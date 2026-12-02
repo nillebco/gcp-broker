@@ -1,0 +1,76 @@
+# Sample: an infra box (gcp-infra) and its agent (gcp-shell), using gcp-broker.
+# Merge into your varda config (~/.varda/config.toml or a fragment it includes).
+# Removed compared with the token-injecting version:
+#   - the two `gcloud auth print-access-token` credentials (CLOUDSDK_AUTH_ACCESS_TOKEN,
+#     GOOGLE_OAUTH_ACCESS_TOKEN) and CLOUDSDK_CORE_ACCOUNT / PROJECT / REGION;
+#   - every *.googleapis.com host, the terraform registry and pypi from the egress:
+#     the box no longer talks to Google Cloud, the broker does.
+
+[sandboxes.gcp-infra]
+primitive = "microsandbox"
+image = "my-agents:latest"           # claude + codex (gcloud/terraform not needed in the box)
+egress = [
+  # msb's `host` group: lets the guest dial host.microsandbox.internal, where the broker
+  # listens. CAVEAT: msb rules name no port, so every service on the host's loopback is
+  # reachable from the box; the broker's bearer token protects the broker, not the others.
+  "host",
+  # the agents themselves
+  "api.anthropic.com",
+  "platform.claude.com",
+  "api.openai.com",
+  "chatgpt.com",
+  "auth.openai.com",
+]
+
+[agents.gcp-shell]
+kind = "acp"
+command = "/bin/sh"
+interactive_command = "/bin/sh"
+interpreter_agent = "local-recap"
+# Prelude: register the broker with claude (user scope, in the throwaway CLAUDE_CONFIG_DIR) and
+# codex (throwaway CODEX_HOME), then start codex; quitting it lands in a shell where `claude`
+# also sees the broker. Nothing here is persisted: both homes are unmounted guest paths.
+interactive_args = ["-c", """
+mkdir -p "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" && chmod 700 "$CODEX_HOME"
+[ -f "$CLAUDE_CONFIG_DIR/.claude.json" ] || printf '{"hasCompletedOnboarding":true}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+if [ -n "${GCP_BROKER_URL:-}" ] && [ -n "${GCP_BROKER_TOKEN:-}" ]; then
+  claude mcp add --scope user --transport http gcp "$GCP_BROKER_URL" \
+    --header "Authorization: Bearer $GCP_BROKER_TOKEN" >/dev/null
+  printf '\\n[mcp_servers.gcp]\\nurl = "%s"\\nbearer_token_env_var = "GCP_BROKER_TOKEN"\\n' "$GCP_BROKER_URL" \
+    >> "$CODEX_HOME/config.toml"
+  echo "gcp-shell: gcp broker at $GCP_BROKER_URL" >&2
+else
+  echo "gcp-shell: no gcp broker for this session (start it with vgcp)" >&2
+fi
+if [ -n "${CODEX_AUTH_B64:-}" ]; then (umask 077; printf %s "$CODEX_AUTH_B64" | base64 -d > "$CODEX_HOME/auth.json"); fi
+unset CODEX_AUTH_B64
+codex --no-daemon --dangerously-bypass-approvals-and-sandbox -C {project}
+exec sh
+"""]
+
+[agents.gcp-shell.env]
+CODEX_HOME = "/opt/codex-home"
+CLAUDE_CONFIG_DIR = "/opt/claude-home"
+IS_SANDBOX = "1"
+
+# The broker endpoint and its per-session token, from what `vgcp` exported on the host.
+# optional: without a broker (plain `varda task add`), the box still starts, just without gcp tools.
+[[agents.gcp-shell.credentials]]
+command = 'test -n "${GCP_BROKER_PORT:-}" && printf "http://host.microsandbox.internal:%s/mcp" "$GCP_BROKER_PORT"'
+env = "GCP_BROKER_URL"
+optional = true
+[[agents.gcp-shell.credentials]]
+command = 'test -f "${GCP_BROKER_TOKEN_FILE:-/nonexistent}" && cat "$GCP_BROKER_TOKEN_FILE"'
+env = "GCP_BROKER_TOKEN"
+optional = true
+
+# Agent logins. varda may run credential commands with a staged $HOME: prefer absolute paths.
+[[agents.gcp-shell.credentials]]
+command = "test -f \"$HOME/.codex/auth.json\" && base64 -i \"$HOME/.codex/auth.json\" | tr -d '\\n' || true"
+env = "CODEX_AUTH_B64"
+[[agents.gcp-shell.credentials]]
+command = "claude-token"               # your helper printing a CLAUDE_CODE_OAUTH_TOKEN
+env = "CLAUDE_CODE_OAUTH_TOKEN"
+
+# Migrating a box that used to receive credentials: also drop any credential that mints a
+# gcloud access token or stages an authorized_user application-default credentials file (a long-lived refresh token).

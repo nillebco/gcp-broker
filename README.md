@@ -1,0 +1,114 @@
+# gcp-broker
+
+A host-side MCP broker that gives a sandboxed coding agent **focused Google Cloud operations**
+without ever handing it a token. The box asks the broker to describe a Cloud Run service, read
+logs, plan Terraform or deploy an allow-listed image. The broker runs the command on the host
+as the right Google identity and returns the result. Writes need a human click on the host.
+
+It follows the shape of an earlier Azure / Azure DevOps broker: loopback Streamable HTTP, a
+per-session bearer token, a policy proposed by the repo and approved on the host, fail-closed
+writes and an audit log, with tools chosen from what agents actually ran.
+See [docs/analysis.md](docs/analysis.md).
+
+## Why
+
+Injecting `gcloud auth print-access-token` into a box gives it everything your account can do
+for an hour. Mounting an `authorized_user` credentials file gives it a refresh token it can
+keep. With the broker, the box holds nothing, and:
+
+- **Several identities side by side.** Each *tenant* has its own gcloud config directory
+  (`~/.config/gcloud-acme`, `~/.config/gcloud-globex`), so brokers for two identities run at the
+  same time and neither depends on which account the host's gcloud has active.
+- **Writes are narrow.** A deploy names a service and an image, both on the repo's allow-list.
+  The agent cannot change env vars, IAM or anything else through it.
+- **Terraform runs from committed code**, in a private workspace, with providers limited to
+  allowed registry namespaces and `local-exec` / `external` refused (see below).
+
+## Install
+
+```sh
+uv tool install git+https://github.com/nillebco/gcp-broker
+mkdir -p ~/.config/gcp-broker/tenants
+cp examples/tenants/acme.yaml ~/.config/gcp-broker/tenants/     # edit account / projects
+gcp-broker login  --tenant acme    # once: signs in inside ~/.config/gcloud-acme only
+gcp-broker status --tenant acme
+```
+
+## Use
+
+```sh
+# in the repo, once and whenever broker.yaml changes on origin/main
+gcp-broker policy approve --repo .
+
+# what a launcher does per session (see examples/varda/vgcp)
+GCP_BROKER_BEARER_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))') \
+  gcp-broker serve --tenant acme --repo . --port 8775
+```
+
+The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <token>`:
+`host.microsandbox.internal` from an msb microVM, `host.docker.internal` from docker.
+
+## Tools
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `gcp_query(command)` | read | Allow-listed gcloud `list`/`describe` (Cloud Run, Build, Artifact Registry, Secret Manager metadata, Scheduler, Functions, Workflows, IAM SAs and workload identity, projects, services, storage, logging sinks, Pub/Sub, Compute, SQL). JSON out; `--account`, `--project`, impersonation and format flags are the broker's. |
+| `gcp_logs_read(filter, freshness, limit)` | read | `gcloud logging read` |
+| `gcp_rest_get(url)` | read | GET on `https://*.googleapis.com`, projects pinned to the tenant. Never Secret Manager, IAM Credentials, STS or OAuth2; no `alt=media` unless the policy allows it |
+| `bq_query(sql)` | read | One `SELECT` / `WITH`, capped by `max_bytes_billed` (default 1 GB) |
+| `tf_plan(directory, ref)` | read | Plans committed code at `ref`; returns a `plan_id` |
+| `tf_show(plan_id)`, `tf_output(plan_id)` | read | The plan; the outputs, sensitive ones masked |
+| `tf_apply(plan_id)` | write | Applies that saved plan, once, after approval |
+| `gcp_build_submit(source_dir, image, config?)` | write | Cloud Build from a folder in the repo to an allow-listed image (`--tag`, or an allow-listed config) |
+| `gcp_run_deploy(service, image)` | write | Points an allow-listed Cloud Run service at an allow-listed image |
+| `gcp_run_job(job, action, image?, args?)` | write | `execute` or `update_image` on an allow-listed job |
+| `gcp_function_call(name, data)` | write | Calls an allow-listed Cloud Function |
+| `gcp_workflow_run(name, data)` | write | Runs an allow-listed Workflow |
+| `gcp_secret_create(name)` | write | Creates an **empty** secret; a human adds the value |
+| `gcp_secret_grant_accessor(name, member)` | write | `secretAccessor` for an allow-listed SA on an allow-listed secret |
+
+**Host-only, never exposed:** `gcloud auth *`, service-account key creation, project IAM
+bindings, `secrets versions access`, `services enable`, anything not in the lists above.
+
+## Policy
+
+A repo proposes `broker.yaml` at its root ([example](examples/broker.yaml)). The broker never
+reads it from the checkout: `gcp-broker policy approve` shows the diff and, after a yes, copies
+it to `~/.config/gcp-broker/approved/<repo>.yaml`, outside every sandbox mount. A running broker
+picks up a newly approved file on the next call.
+
+- Read tools are on unless `enabled: false`; `allow_list` narrows them (e.g. `tf_plan` directories).
+- Write tools are off unless `enabled: true`, always scoped by `allow_list` (and `images`,
+  `configs`, `members` where relevant), and each call asks for approval unless `approve: false`.
+
+## Approvals
+
+`GCP_BROKER_APPROVER=dialog` (the default on macOS) shows a native dialog on the host with the
+tool, the tenant and what will change (for `tf_apply`, one line per resource). It defaults to
+Refuse and gives up after 3 minutes. `deny` refuses all approvals (headless hosts).
+
+## Terraform safety
+
+The repo is writable from the box, so Terraform never runs in it. `tf_plan`:
+
+1. `git archive`s the commit into `~/.local/state/gcp-broker/plans/<id>/`;
+2. installs providers only from `registry.terraform.io/hashicorp/{google,google-beta,random,archive,null,time}`
+   plus the policy's `tf_plan.providers`, into the broker's own plugin cache;
+3. refuses `local-exec` provisioners, `external` data sources and the `local` provider, in the
+   code and in fetched modules;
+4. plans with `GOOGLE_OAUTH_ACCESS_TOKEN` minted for that call.
+
+## Audit
+
+Every call, refused or not, is a line in `~/.local/state/gcp-broker/audit.jsonl`.
+
+## varda
+
+See [docs/varda.md](docs/varda.md): a launcher that starts a broker per session and a sandbox
+and agent config that pass its endpoint and token to Claude and Codex in the box.
+
+## Development
+
+```sh
+uv sync && uv run pytest
+```

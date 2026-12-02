@@ -1,0 +1,229 @@
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from gcp_broker import gcloud, terraform
+from gcp_broker.config import Policy, PolicyError, Tenant, check_outside, load_policy, load_tenant
+from gcp_broker.server import Broker
+
+
+@pytest.fixture
+def tenant(tmp_path):
+    return Tenant(name="acme", account="me@example.com", config_dir=tmp_path / "gcloud-acme",
+                  projects=["proj-a"], default_project="proj-a")
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    seen = []
+
+    def fake_run(argv, tenant, timeout=0, env_extra=None, cwd=None):
+        seen.append({"argv": argv, "env": env_extra, "cwd": cwd})
+        return {"ok": True, "result": []}
+
+    monkeypatch.setattr(gcloud, "run", fake_run)
+    monkeypatch.setattr(gcloud, "access_token", lambda t: "tok")
+    return seen
+
+
+@pytest.fixture(autouse=True)
+def state(tmp_path, monkeypatch):
+    monkeypatch.setattr(terraform, "STATE", tmp_path / "state")
+    monkeypatch.setattr("gcp_broker.server.AUDIT", tmp_path / "state" / "audit.jsonl")
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "deny")
+
+
+# ---------------------------------------------------------------- tenant / policy
+
+
+def test_tenant_pins_projects(tenant):
+    assert tenant.project(None) == "proj-a"
+    with pytest.raises(PolicyError):
+        tenant.project("someone-elses")
+
+
+def test_load_tenant_defaults(tmp_path):
+    f = tmp_path / "globex.yaml"
+    f.write_text("account: a@b.c\nprojects: [p1, p2]\n")
+    t = load_tenant(str(f))
+    assert t.default_project == "p1" and t.config_dir.name == "gcloud-globex"
+
+
+def test_dangerous_tools_fail_closed():
+    p = Policy(tools={})
+    assert p.enabled("gcp_query") and not p.enabled("gcp_run_deploy")
+    with pytest.raises(PolicyError):
+        Policy(tools={"gcp_run_deploy": {"enabled": True}}).check("gcp_run_deploy", "svc")
+
+
+def test_allow_list_patterns():
+    p = Policy(tools={"gcp_run_deploy": {"enabled": True, "allow_list": ["api-*"]}})
+    p.check("gcp_run_deploy", "api-dev")
+    with pytest.raises(PolicyError):
+        p.check("gcp_run_deploy", "billing")
+
+
+def test_unknown_tool_in_policy(tmp_path):
+    f = tmp_path / "p.yaml"
+    f.write_text("tools:\n  gcp_delete_everything: {enabled: true}\n")
+    with pytest.raises(ValueError):
+        load_policy(f)
+
+
+def test_policy_inside_repo_refused(tmp_path):
+    with pytest.raises(ValueError):
+        check_outside(tmp_path / "repo" / "broker.yaml", tmp_path / "repo")
+    check_outside(tmp_path / "approved.yaml", tmp_path / "repo")
+
+
+# ---------------------------------------------------------------- gcloud reads
+
+
+def test_query_allows_reads_and_pins_identity(tenant, calls):
+    gcloud.query(tenant, ["gcloud", "run", "services", "describe", "svc", "--region=us-central1"])
+    argv = calls[0]["argv"]
+    assert argv[:5] == ["gcloud", "run", "services", "describe", "svc"]
+    assert "--account=me@example.com" in argv and "--project=proj-a" in argv and "--format=json" in argv
+
+
+@pytest.mark.parametrize("cmd", [
+    ["run", "deploy", "svc"],
+    ["secrets", "versions", "access", "latest", "--secret=x"],
+    ["auth", "print-access-token"],
+    ["iam", "service-accounts", "keys", "create", "k.json"],
+    ["projects", "add-iam-policy-binding", "p"],
+])
+def test_query_refuses_non_reads(tenant, calls, cmd):
+    with pytest.raises(PolicyError):
+        gcloud.query(tenant, cmd)
+    assert not calls
+
+
+@pytest.mark.parametrize("flag", ["--account=x", "--project=other", "--impersonate-service-account=sa",
+                                  "--access-token-file=/t", "--format=yaml"])
+def test_query_refuses_identity_flags(tenant, calls, flag):
+    with pytest.raises(PolicyError):
+        gcloud.query(tenant, ["run", "services", "list", flag])
+
+
+@pytest.mark.parametrize("url", [
+    "http://run.googleapis.com/v2/projects/proj-a/locations/us-central1/services",
+    "https://evil.example.com/x",
+    "https://secretmanager.googleapis.com/v1/projects/proj-a/secrets/s/versions/latest:access",
+    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/x:generateAccessToken",
+    "https://run.googleapis.com/v2/projects/other-proj/locations/us-central1/services",
+    "https://storage.googleapis.com/storage/v1/b/bkt/o/obj?alt=media",
+])
+def test_rest_get_refusals(tenant, url):
+    with pytest.raises(PolicyError):
+        gcloud.rest_get(tenant, url)
+
+
+@pytest.mark.parametrize("sql", ["DELETE FROM d.t WHERE true", "select 1; drop table d.t",
+                                 "EXPORT DATA OPTIONS(uri='gs://x/*') AS SELECT 1", "CREATE TABLE d.t AS SELECT 1"])
+def test_bq_refuses_writes(tenant, calls, sql):
+    with pytest.raises(PolicyError):
+        gcloud.bq_query(tenant, sql)
+
+
+def test_bq_caps_bytes(tenant, calls):
+    gcloud.bq_query(tenant, "WITH a AS (SELECT 1) SELECT * FROM a;", max_bytes_billed=123)
+    assert "--maximum_bytes_billed=123" in calls[0]["argv"]
+
+
+# ---------------------------------------------------------------- broker gating
+
+
+def test_write_tool_needs_policy_and_approval(tenant, calls, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    off = Broker(tenant, Policy(tools={}), repo).tool("gcp_run_deploy")
+    assert off(service="svc", image="img")["ok"] is False
+
+    policy = Policy(tools={"gcp_run_deploy": {"enabled": True, "allow_list": ["svc"], "images": ["reg/img:*"]}})
+    deploy = Broker(tenant, policy, repo).tool("gcp_run_deploy")
+    refused = deploy(service="svc", image="reg/img:1")  # approver = deny
+    assert refused["ok"] is False and "approvals are off" in refused["error"]
+    assert deploy(service="svc", image="elsewhere/img:1")["ok"] is False
+    assert not calls
+
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    assert deploy(service="svc", image="reg/img:1")["ok"] is True
+    assert calls[0]["argv"][:4] == ["gcloud", "run", "deploy", "svc"]
+    audit = [json.loads(line) for line in (tmp_path / "state" / "audit.jsonl").read_text().splitlines()]
+    assert [a["outcome"].split(":")[0] for a in audit] == ["refused", "refused", "refused", "ok"]
+
+
+def test_build_source_must_stay_in_repo(tenant, calls, tmp_path, monkeypatch):
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = Policy(tools={"gcp_build_submit": {"enabled": True, "images": ["reg/*"]}})
+    build = Broker(tenant, policy, repo).tool("gcp_build_submit")
+    assert build(source_dir="../..", image="reg/x")["ok"] is False
+    assert build(source_dir=".", image="reg/x")["ok"] is True
+
+
+# ---------------------------------------------------------------- terraform
+
+
+def _git_repo(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir()
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    for cmd in (["init", "-q"], ["add", "."], ["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(path), *cmd], check=True)
+    return path
+
+
+def test_tf_plan_uses_committed_code_and_token(tenant, calls, tmp_path):
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": 'resource "null_resource" "x" {}\n'})
+    (repo / "deploy" / "main.tf").write_text('resource "null_resource" "uncommitted" {}\n')
+    result = terraform.plan(tenant, repo, "deploy")
+    assert result["plan_id"]
+    workspace = terraform.STATE / "plans" / result["plan_id"]
+    assert "uncommitted" not in (workspace / "src" / "deploy" / "main.tf").read_text()
+    init, plan = calls
+    assert init["argv"][:2] == ["terraform", "init"] and plan["argv"][:2] == ["terraform", "plan"]
+    assert plan["env"]["GOOGLE_OAUTH_ACCESS_TOKEN"] == "tok"
+    assert "registry.terraform.io/hashicorp/google" in (workspace / "broker.tfrc").read_text()
+
+
+@pytest.mark.parametrize("hcl", [
+    'resource "null_resource" "x" {\n  provisioner "local-exec" { command = "id" }\n}\n',
+    'data "external" "x" { program = ["sh", "-c", "id"] }\n',
+])
+def test_tf_plan_refuses_host_execution(tenant, calls, tmp_path, hcl):
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": hcl})
+    with pytest.raises(PolicyError):
+        terraform.plan(tenant, repo, "deploy")
+    assert not calls
+
+
+def test_tf_plan_refuses_path_escape(tenant, calls, tmp_path):
+    repo = _git_repo(tmp_path / "repo", {"main.tf": ""})
+    for bad in ("../x", "/etc"):
+        with pytest.raises(PolicyError):
+            terraform.plan(tenant, repo, bad)
+    with pytest.raises(PolicyError):
+        terraform.plan(tenant, repo, ".", ref="--output=/tmp/x")
+
+
+def test_tf_apply_needs_allow_list_and_approval(tenant, calls, tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": ""})
+    plan_id = terraform.plan(tenant, repo, "deploy")["plan_id"]
+    monkeypatch.setattr(terraform, "summary", lambda t, p: "1 change")
+    policy = Policy(tools={"tf_apply": {"enabled": True, "allow_list": ["deploy"]}})
+    apply = Broker(tenant, policy, repo).tool("tf_apply")
+    assert apply(plan_id=plan_id)["ok"] is False  # approver = deny
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    assert apply(plan_id=plan_id)["ok"] is True
+    assert calls[-1]["argv"][:2] == ["terraform", "apply"]
+    assert apply(plan_id=plan_id)["ok"] is False  # a plan applies once
+    assert apply(plan_id="../../etc")["ok"] is False

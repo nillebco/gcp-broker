@@ -1,0 +1,6 @@
+# ~/.config/gcp-broker/tenants/globex.yaml
+account: you@globex.example
+config_dir: ~/.config/gcloud-globex
+projects: [globex-data-654321, globex-sandbox-111111]
+default_project: globex-data-654321
+regions: [us-central1]

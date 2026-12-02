@@ -1,0 +1,33 @@
+# broker.yaml at a repo's root (here: a Cloud Run service with Terraform in deploy/terraform).
+# The broker never reads this file from the checkout: `gcp-broker policy approve` copies
+# origin/main:broker.yaml to ~/.config/gcp-broker/approved/<repo>.yaml after you say yes.
+#
+# Read tools (gcp_query, gcp_logs_read, gcp_rest_get, bq_query, tf_plan, tf_show, tf_output)
+# are on unless set `enabled: false`. Everything else is off unless enabled here, limited to
+# its allow_list, and asks you on the host each time unless `approve: false`.
+tools:
+  bq_query:
+    max_bytes_billed: 2000000000
+  tf_plan:
+    allow_list: [deploy/terraform]
+  tf_apply:
+    enabled: true
+    allow_list: [deploy/terraform]
+  gcp_build_submit:
+    enabled: true
+    images: ["us-central1-docker.pkg.dev/acme-prod-123456/api/*"]
+  gcp_run_deploy:
+    enabled: true
+    allow_list: [api]
+    images: ["us-central1-docker.pkg.dev/acme-prod-123456/api/*"]
+  gcp_run_job:
+    enabled: true
+    allow_list: [indexer]
+    images: ["us-central1-docker.pkg.dev/acme-prod-123456/api/*"]
+  gcp_secret_create:
+    enabled: true
+    allow_list: ["api-*"]
+  gcp_secret_grant_accessor:
+    enabled: true
+    allow_list: ["api-*"]
+    members: ["serviceAccount:api@acme-prod-123456.iam.gserviceaccount.com"]

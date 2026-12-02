@@ -1,0 +1,242 @@
+"""The MCP server: one tenant, one repo, one approved policy per broker process.
+
+Loopback only, Streamable HTTP, a per-session bearer token. Each tool call is checked
+against the approved policy (reread when it changes), approved by a human when the tool is
+dangerous, run with the tenant's own gcloud config, and written to the audit log.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from . import approvals, gcloud, terraform
+from .config import DANGEROUS_TOOLS, Policy, PolicyError, Tenant
+
+AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
+
+INSTRUCTIONS = """\
+Google Cloud operations for this repo, run on the host as the tenant's account. You never
+hold a token: do not run gcloud, bq or terraform against the cloud in the box; use these tools.
+Reads: gcp_query (allow-listed gcloud list/describe), gcp_logs_read, gcp_rest_get, bq_query.
+Terraform: commit first, then tf_plan (directory, ref) -> plan_id; tf_show / tf_output; tf_apply(plan_id)
+asks the human. Builds and deploys (gcp_build_submit, gcp_run_deploy, gcp_run_job, …) are limited
+to the targets in the repo's approved broker policy and each asks the human on the host.
+A refusal comes back as {"ok": false, "error": ...}: report it, do not look for a way around it.
+"""
+
+
+class Broker:
+    def __init__(self, tenant: Tenant, policy: Policy, repo: Path):
+        self.tenant, self.policy, self.repo = tenant, policy, repo.resolve()
+
+    # ------------------------------------------------------------ plumbing
+
+    def _audit(self, tool: str, args: dict[str, Any], outcome: str) -> None:
+        AUDIT.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tenant": self.tenant.name,
+                 "repo": str(self.repo), "tool": tool, "args": args, "outcome": outcome}
+        with AUDIT.open("a") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+    def _gate(self, tool: str, details: str) -> None:
+        self.policy.reload_if_changed()
+        if not self.policy.enabled(tool):
+            raise PolicyError(f"{tool} is not enabled by this repo's approved policy")
+        if self.policy.needs_approval(tool):
+            ok, why = approvals.approve(self.tenant.name, tool, details)
+            if not ok:
+                raise PolicyError(f"{tool}: {why}")
+
+    def _source_dir(self, source_dir: str) -> str:
+        path = (self.repo / source_dir).resolve()
+        if path != self.repo and self.repo not in path.parents:
+            raise PolicyError("source_dir must be inside the repo")
+        return str(path)
+
+    # ------------------------------------------------------------ read tools
+
+    def gcp_query(self, command: list[str], project: Optional[str] = None) -> dict:
+        """Run an allow-listed read-only gcloud command, e.g. ["run","services","describe","svc","--region=us-central1"]. JSON out."""
+        self._gate("gcp_query", " ".join(command))
+        return gcloud.query(self.tenant, command, project)
+
+    def gcp_logs_read(self, filter: str, project: Optional[str] = None, freshness: str = "1h", limit: int = 100) -> dict:
+        """Cloud Logging entries matching a filter (gcloud logging read), newest first."""
+        self._gate("gcp_logs_read", filter)
+        return gcloud.logs_read(self.tenant, filter, project, freshness, limit)
+
+    def gcp_rest_get(self, url: str) -> dict:
+        """GET a https://*.googleapis.com URL (no Secret Manager payloads, no token endpoints)."""
+        self._gate("gcp_rest_get", url)
+        return gcloud.rest_get(self.tenant, url, bool(self.policy.rule("gcp_rest_get").get("allow_media")))
+
+    def bq_query(self, sql: str, project: Optional[str] = None, max_rows: int = 1000) -> dict:
+        """Run one read-only BigQuery SELECT, capped by the policy's max_bytes_billed (default 1 GB)."""
+        self._gate("bq_query", sql)
+        cap = int(self.policy.rule("bq_query").get("max_bytes_billed") or 1_000_000_000)
+        return gcloud.bq_query(self.tenant, sql, project, max_rows, cap)
+
+    def tf_plan(self, directory: str, ref: str = "HEAD", variables: Optional[dict[str, str]] = None,
+                project: Optional[str] = None) -> dict:
+        """Plan COMMITTED Terraform in `directory` (relative to the repo) at `ref`, on the host. Returns plan_id."""
+        self._gate("tf_plan", directory)
+        self.policy.check("tf_plan", directory)
+        providers = [str(p) for p in self.policy.rule("tf_plan").get("providers") or []]
+        return terraform.plan(self.tenant, self.repo, directory, ref, variables, providers, project)
+
+    def tf_show(self, plan_id: str) -> dict:
+        """The human-readable plan for a plan_id from tf_plan."""
+        self._gate("tf_show", plan_id)
+        return terraform.show(self.tenant, plan_id)
+
+    def tf_output(self, plan_id: str) -> dict:
+        """Terraform outputs (sensitive ones masked) for the directory a plan_id was made from."""
+        self._gate("tf_output", plan_id)
+        return terraform.output(self.tenant, plan_id)
+
+    # ------------------------------------------------------------ write tools
+
+    def tf_apply(self, plan_id: str) -> dict:
+        """Apply a saved plan by id. A human approves it on the host first."""
+        self.policy.reload_if_changed()
+        meta_dir = terraform._plan_dir(plan_id)
+        directory = json.loads((meta_dir / "meta.json").read_text())["directory"]
+        self.policy.check("tf_apply", directory)
+        self._gate("tf_apply", terraform.summary(self.tenant, plan_id))
+        return terraform.apply(self.tenant, plan_id)
+
+    def gcp_build_submit(self, source_dir: str, image: str, region: Optional[str] = None,
+                         project: Optional[str] = None, config: Optional[str] = None) -> dict:
+        """Cloud Build: build `source_dir` (in the repo) into `image` (allow-listed), with --tag or an allow-listed config."""
+        self.policy.check("gcp_build_submit", image, "images")
+        if config:
+            self.policy.check("gcp_build_submit", config, "configs")
+        path = self._source_dir(source_dir)
+        self._gate("gcp_build_submit", f"build {source_dir}\n-> {image}" + (f"\nconfig {config}" if config else ""))
+        return gcloud.build_submit(self.tenant, path, image, region, project, config)
+
+    def gcp_run_deploy(self, service: str, image: str, region: Optional[str] = None, project: Optional[str] = None) -> dict:
+        """Point an allow-listed Cloud Run service at a new image (allow-listed). Nothing else about it changes."""
+        self.policy.check("gcp_run_deploy", service)
+        self.policy.check("gcp_run_deploy", image, "images")
+        self._gate("gcp_run_deploy", f"service {service}\nimage {image}")
+        return gcloud.run_deploy(self.tenant, service, image, region, project)
+
+    def gcp_run_job(self, job: str, action: str = "execute", image: Optional[str] = None,
+                    args: Optional[list[str]] = None, region: Optional[str] = None, project: Optional[str] = None) -> dict:
+        """Execute an allow-listed Cloud Run job (optional args), or update its image (action=update_image)."""
+        self.policy.check("gcp_run_job", job)
+        if image:
+            self.policy.check("gcp_run_job", image, "images")
+        self._gate("gcp_run_job", f"{action} {job}" + (f"\nimage {image}" if image else "") + (f"\nargs {args}" if args else ""))
+        return gcloud.run_job(self.tenant, job, action, image, args, region, project)
+
+    def gcp_function_call(self, name: str, data: str = "{}", region: Optional[str] = None,
+                          project: Optional[str] = None) -> dict:
+        """Call an allow-listed Cloud Function with a JSON payload."""
+        self.policy.check("gcp_function_call", name)
+        self._gate("gcp_function_call", f"{name}\n{data[:500]}")
+        return gcloud.function_call(self.tenant, name, data, region, project)
+
+    def gcp_workflow_run(self, name: str, data: str = "{}", region: Optional[str] = None,
+                         project: Optional[str] = None) -> dict:
+        """Run an allow-listed Workflow with a JSON argument and wait for its result."""
+        self.policy.check("gcp_workflow_run", name)
+        self._gate("gcp_workflow_run", f"{name}\n{data[:500]}")
+        return gcloud.workflow_run(self.tenant, name, data, region, project)
+
+    def gcp_secret_create(self, name: str, project: Optional[str] = None) -> dict:
+        """Create an EMPTY Secret Manager secret (allow-listed name). A human adds its value."""
+        self.policy.check("gcp_secret_create", name)
+        self._gate("gcp_secret_create", name)
+        return gcloud.secret_create(self.tenant, name, project)
+
+    def gcp_secret_grant_accessor(self, name: str, member: str, project: Optional[str] = None) -> dict:
+        """Grant a service account secretAccessor on an allow-listed secret."""
+        self.policy.check("gcp_secret_grant_accessor", name)
+        self.policy.check("gcp_secret_grant_accessor", member, "members")
+        self._gate("gcp_secret_grant_accessor", f"{name}\n-> {member}")
+        return gcloud.secret_grant_accessor(self.tenant, name, member, project)
+
+    # ------------------------------------------------------------ wiring
+
+    def tool(self, name: str):
+        """The bound method, wrapped so a refusal or failure is the result, and every call is audited."""
+        method = getattr(self, name)
+
+        @functools.wraps(method)
+        def call(*args, **kwargs):
+            bound = inspect.signature(method).bind(*args, **kwargs)
+            try:
+                result = method(*args, **kwargs)
+                self._audit(name, dict(bound.arguments), "ok" if result.get("ok", True) else "failed")
+                return result
+            except PolicyError as error:
+                self._audit(name, dict(bound.arguments), f"refused: {error}")
+                return {"ok": False, "error": str(error)}
+            except Exception as error:  # noqa: BLE001 - worded back to the agent
+                self._audit(name, dict(bound.arguments), f"error: {error}")
+                return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+
+        return call
+
+
+class _Verifier:
+    def __init__(self, token: str):
+        self._token = token
+
+    async def verify_token(self, token: str):
+        from mcp.server.auth.provider import AccessToken
+
+        if not secrets.compare_digest(token, self._token):
+            return None
+        return AccessToken(token=token, client_id="gcp-broker-client", scopes=["gcp-broker"])
+
+
+def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
+    from mcp.server.auth.settings import AuthSettings
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("gcp-broker binds to loopback only")
+    bearer = os.environ.get("GCP_BROKER_BEARER_TOKEN")
+    if not bearer:
+        raise SystemExit("set GCP_BROKER_BEARER_TOKEN (the launcher mints it; never pass it in argv)")
+    url = f"http://{host}:{port}"
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        # docker boxes dial host.docker.internal, msb microVMs host.microsandbox.internal.
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "host.docker.internal:*",
+                       "host.microsandbox.internal:*"],
+    )
+    try:  # mcp 2.x
+        from mcp.server.mcpserver import MCPServer
+
+        auth = AuthSettings(issuer_url=url, resource_server_url=url, validate_token_resource=False)
+        mcp = MCPServer(f"gcp-{broker.tenant.name}", instructions=INSTRUCTIONS,
+                        token_verifier=_Verifier(bearer), auth=auth)
+        run_kwargs = {"host": host, "port": port, "transport_security": security}
+    except ImportError:  # mcp 1.x
+        from mcp.server.fastmcp import FastMCP
+
+        auth = AuthSettings(issuer_url=url, resource_server_url=url)
+        mcp = FastMCP(f"gcp-{broker.tenant.name}", instructions=INSTRUCTIONS, host=host, port=port,
+                      token_verifier=_Verifier(bearer), auth=auth, transport_security=security)
+        run_kwargs = {}
+
+    listed = []
+    for name in sorted(DANGEROUS_TOOLS | {"gcp_query", "gcp_logs_read", "gcp_rest_get", "bq_query",
+                                          "tf_plan", "tf_show", "tf_output"}):
+        if broker.policy.enabled(name):
+            mcp.tool()(broker.tool(name))
+            listed.append(name)
+    print(f"gcp-broker [{broker.tenant.name}] as {broker.tenant.account} on {url}/mcp, repo {broker.repo}", flush=True)
+    print(f"tools: {', '.join(listed)}", flush=True)
+    mcp.run(transport="streamable-http", **run_kwargs)

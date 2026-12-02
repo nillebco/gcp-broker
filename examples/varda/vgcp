@@ -1,0 +1,39 @@
+#!/bin/sh
+# vgcp — an infra box with NO cloud credentials: every Google Cloud operation goes through a
+# gcp-broker started here, on the host, for this session only, and stopped when it ends.
+#
+#   vgcp ["task name"]            # broker for the default tenant on the current repo
+#   VGCP_TENANT=globex vgcp "…"   # same box, another tenant (brokers run side by side)
+set -eu
+
+TENANT="${VGCP_TENANT:-acme}"
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+TASK_NAME="${1:-$TENANT deploy shell}"
+
+gcp-broker status --tenant "$TENANT" >&2 || {
+  echo "vgcp: run 'gcp-broker login --tenant $TENANT' first" >&2; exit 1; }
+
+state="$HOME/.local/state/gcp-broker/sessions"
+mkdir -p "$state" && chmod 700 "$state"
+port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+token_file="$(mktemp "$state/token.XXXXXX")"   # mktemp creates it 0600
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$token_file"
+
+# The token reaches the broker through its environment, never argv.
+GCP_BROKER_BEARER_TOKEN="$(cat "$token_file")" \
+  gcp-broker serve --tenant "$TENANT" --repo "$REPO" --port "$port" >"$state/broker-$port.log" 2>&1 &
+broker=$!
+trap 'kill "$broker" 2>/dev/null || true; rm -f "$token_file"' EXIT INT TERM
+
+i=0
+until nc -z 127.0.0.1 "$port" 2>/dev/null; do
+  i=$((i + 1)); [ "$i" -lt 100 ] || { echo "vgcp: broker did not start, see $state/broker-$port.log" >&2; exit 1; }
+  kill -0 "$broker" 2>/dev/null || { cat "$state/broker-$port.log" >&2; exit 1; }
+  sleep 0.1
+done
+echo "vgcp: gcp-broker [$TENANT] on 127.0.0.1:$port for $REPO (log: $state/broker-$port.log)" >&2
+
+# varda's credential commands read these two (see varda-gcp.toml in this folder).
+export GCP_BROKER_PORT="$port" GCP_BROKER_TOKEN_FILE="$token_file"
+# Not exec: the trap must stop the broker when the task ends.
+varda task add "$TASK_NAME" --project "$REPO" --agent gcp-shell --sandbox gcp-infra --exec --interactive --reuse

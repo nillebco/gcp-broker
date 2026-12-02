@@ -1,0 +1,27 @@
+[project]
+name = "gcp-broker"
+version = "0.1.0"
+description = "Host-side MCP broker that gives sandboxed coding agents focused Google Cloud operations without ever handing them a token"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=1.9,<3",
+    "pyyaml>=6",
+]
+
+[project.scripts]
+gcp-broker = "gcp_broker.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gcp_broker"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

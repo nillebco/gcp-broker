@@ -1,0 +1,6 @@
+# ~/.config/gcp-broker/tenants/acme.yaml
+account: you@acme.example
+config_dir: ~/.config/gcloud-acme       # its own gcloud config: never the host's active one
+projects: [acme-prod-123456]
+default_project: acme-prod-123456
+regions: [us-central1]

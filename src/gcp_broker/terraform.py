@@ -5,11 +5,12 @@ controls `.terraform/` (provider binaries) and could add `local-exec` / `externa
 would run its code on the host with the tenant's token. Instead each plan:
 
 1. exports the repo at a commit (`git archive`, default HEAD) into a private workspace;
-2. installs providers only from the registry namespaces the policy allows (a CLI config with
+2. refuses local state (the apply would happen in the broker's workspace);
+3. installs providers only from the registry namespaces the policy allows (a CLI config with
    `provider_installation { direct { include = [...] } }`), in the broker's own plugin cache;
-3. after `init` (so remote modules are fetched too), refuses any `local-exec` provisioner,
+4. after `init` (so remote modules are fetched too), refuses any `local-exec` provisioner,
    `external` data source or provider outside the allow-list;
-4. plans with GOOGLE_OAUTH_ACCESS_TOKEN minted for this call; the agent never sees it.
+5. plans with GOOGLE_OAUTH_ACCESS_TOKEN minted for this call; the agent never sees it.
 
 `tf_apply` applies only a saved plan by id, after a human approves.
 """
@@ -66,6 +67,18 @@ def _scan(root: Path) -> None:
                 raise PolicyError(f"{rel} uses {what}; the broker will not run it on the host")
 
 
+_BACKEND = re.compile(r'backend\s+"([a-z0-9_]+)"')
+
+
+def _require_remote_backend(work: Path) -> None:
+    """The plan runs in the broker's workspace: with local state, the apply would write a state
+    file nobody reads again and the repo's copy would go stale. Refuse it."""
+    kinds = {m.group(1) for f in work.glob("*.tf") for m in _BACKEND.finditer(f.read_text(errors="ignore"))}
+    if not kinds or kinds == {"local"}:
+        raise PolicyError("this Terraform keeps its state locally; move it to a remote backend (gcs) "
+                          "before planning through the broker")
+
+
 def _tf(args: list[str], cwd: Path, tenant: Tenant, tfrc: Path, timeout: int = 1800) -> dict[str, Any]:
     env = {
         "TF_CLI_CONFIG_FILE": str(tfrc),
@@ -110,6 +123,7 @@ def plan(tenant: Tenant, repo: Path, directory: str, ref: str = "HEAD", variable
         shutil.rmtree(workspace)
         raise PolicyError(f"{directory} does not exist at {sha[:10]}")
     _scan(src)
+    _require_remote_backend(work)
     tfrc = _cli_config(workspace, (providers or []) + DEFAULT_PROVIDERS)
     init = _tf(["init", "-no-color", "-input=false"], work, tenant, tfrc)
     if not init["ok"]:

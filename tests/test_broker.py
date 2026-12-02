@@ -171,6 +171,16 @@ def test_build_source_must_stay_in_repo(tenant, calls, tmp_path, monkeypatch):
 # ---------------------------------------------------------------- terraform
 
 
+GCS = 'terraform {\n  backend "gcs" { bucket = "b" }\n}\n'
+
+
+def test_tf_plan_refuses_local_state(tenant, calls, tmp_path):
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": 'resource "null_resource" "x" {}\n'})
+    with pytest.raises(PolicyError, match="locally"):
+        terraform.plan(tenant, repo, "deploy")
+    assert not calls
+
+
 def _git_repo(path: Path, files: dict[str, str]) -> Path:
     path.mkdir()
     for name, text in files.items():
@@ -182,7 +192,7 @@ def _git_repo(path: Path, files: dict[str, str]) -> Path:
 
 
 def test_tf_plan_uses_committed_code_and_token(tenant, calls, tmp_path):
-    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": 'resource "null_resource" "x" {}\n'})
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": GCS + 'resource "null_resource" "x" {}\n'})
     (repo / "deploy" / "main.tf").write_text('resource "null_resource" "uncommitted" {}\n')
     result = terraform.plan(tenant, repo, "deploy")
     assert result["plan_id"]
@@ -215,7 +225,7 @@ def test_tf_plan_refuses_path_escape(tenant, calls, tmp_path):
 
 
 def test_tf_apply_needs_allow_list_and_approval(tenant, calls, tmp_path, monkeypatch):
-    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": ""})
+    repo = _git_repo(tmp_path / "repo", {"deploy/main.tf": GCS})
     plan_id = terraform.plan(tenant, repo, "deploy")["plan_id"]
     monkeypatch.setattr(terraform, "summary", lambda t, p: "1 change")
     policy = Policy(tools={"tf_apply": {"enabled": True, "allow_list": ["deploy"]}})

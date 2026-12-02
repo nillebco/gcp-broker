@@ -92,11 +92,13 @@ Refuse and gives up after 3 minutes. `deny` refuses all approvals (headless host
 The repo is writable from the box, so Terraform never runs in it. `tf_plan`:
 
 1. `git archive`s the commit into `~/.local/state/gcp-broker/plans/<id>/`;
-2. installs providers only from `registry.terraform.io/hashicorp/{google,google-beta,random,archive,null,time}`
+2. refuses a directory whose state is local (no remote `backend`): the apply would write a state
+   file in the broker's workspace and the repo's copy would go stale;
+3. installs providers only from `registry.terraform.io/hashicorp/{google,google-beta,random,archive,null,time}`
    plus the policy's `tf_plan.providers`, into the broker's own plugin cache;
-3. refuses `local-exec` provisioners, `external` data sources and the `local` provider, in the
+4. refuses `local-exec` provisioners, `external` data sources and the `local` provider, in the
    code and in fetched modules;
-4. plans with `GOOGLE_OAUTH_ACCESS_TOKEN` minted for that call.
+5. plans with `GOOGLE_OAUTH_ACCESS_TOKEN` minted for that call.
 
 ## Audit
 

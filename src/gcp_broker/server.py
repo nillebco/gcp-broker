@@ -38,8 +38,10 @@ git for this repo, run on the host with the host's credentials. The box has none
 git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
 rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*: push a
 feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
-GitHub settings of these repos (when the policy allows): gh_variables_list, gh_variable_set
-(Actions variables, never secrets), gh_branch_protection. Each write asks the human on the host.
+Pull requests: gh_pr_list, gh_pr_view, gh_pr_create (after git_push), gh_pr_comment; gh_pr_review and
+gh_pr_merge when the policy allows, each approved by the human on the host.
+GitHub settings (when the policy allows): gh_variables_list, gh_variable_set (Actions variables, never
+secrets), gh_branch_protection.
 """
 
 
@@ -240,6 +242,57 @@ class Broker:
         self._gate("gh_branch_protection", f"{slug} branch {branch}\nchecks {required_checks or []}\n"
                                            f"require PR {require_pr} ({approvals} approvals)")
         return github.branch_protection(slug, branch, required_checks or [], require_pr, approvals)
+
+    def gh_pr_list(self, state: str = "open", limit: int = 30, repo: Optional[str] = None) -> dict:
+        """Pull requests of the session repo (or `repo`, a nested repo's relative path). state: open|closed|merged|all."""
+        self._gate("gh_pr_list", repo or ".")
+        return github.pr_list(self._github_repo(repo), state, limit)
+
+    def gh_pr_view(self, number: int, diff: bool = False, repo: Optional[str] = None) -> dict:
+        """One PR: description, checks, reviews, comments, files; `diff` adds the patch."""
+        self._gate("gh_pr_view", f"{repo or '.'} #{number}")
+        return github.pr_view(self._github_repo(repo), number, diff)
+
+    def gh_pr_create(self, head: str, title: str, body: str = "", base: Optional[str] = None, draft: bool = False,
+                     repo: Optional[str] = None) -> dict:
+        """Open a PR from `head` (a branch you pushed with git_push) into `base` (default: the repo's default
+        branch). Returns its URL."""
+        self._gate("gh_pr_create", f"{repo or '.'} {head} -> {base or 'default'}")
+        slug = self._github_repo(repo)
+        if not base:
+            info = github.gh(["repo", "view", slug, "--json", "defaultBranchRef"])
+            base = ((info.get("result") or {}).get("defaultBranchRef") or {}).get("name") or "main"
+        return github.pr_create(slug, head, base, title, body, draft)
+
+    def gh_pr_comment(self, number: int, body: str, repo: Optional[str] = None) -> dict:
+        """Comment on a PR (as the human's GitHub account)."""
+        self._gate("gh_pr_comment", f"{repo or '.'} #{number}")
+        return github.pr_comment(self._github_repo(repo), number, body)
+
+    def gh_pr_review(self, number: int, event: str, body: str = "", repo: Optional[str] = None) -> dict:
+        """Review a PR: event approve | request_changes | comment. GitHub refuses approving your own PR (the
+        broker acts as the human's account). The human approves each call."""
+        slug = self._github_repo(repo)
+        self._gate("gh_pr_review", f"{slug} #{number}: {event}\n{body[:500]}")
+        return github.pr_review(slug, number, event, body)
+
+    def gh_pr_merge(self, number: int, method: str = "squash", delete_branch: bool = True,
+                    repo: Optional[str] = None) -> dict:
+        """Merge a PR (squash | merge | rebase) once GitHub says it is mergeable; only into the base branches the
+        policy lists, never bypassing rules. Merging into main may deploy: the human approves each call."""
+        slug = self._github_repo(repo)
+        pr = github.gh(["pr", "view", str(number), "--repo", slug, "--json", "baseRefName,state,isDraft,mergeable,title,headRefName"])
+        info = pr.get("result") or {}
+        if not pr["ok"] or not info:
+            raise PolicyError(f"no PR #{number} in {slug}")
+        self.policy.check("gh_pr_merge", info["baseRefName"])
+        if info.get("state") != "OPEN" or info.get("isDraft"):
+            raise PolicyError(f"PR #{number} is {info.get('state', '?').lower()}{' (draft)' if info.get('isDraft') else ''}")
+        if info.get("mergeable") != "MERGEABLE":
+            raise PolicyError(f"PR #{number} is not mergeable ({info.get('mergeable')}): rebase or fix conflicts first")
+        self._gate("gh_pr_merge", f"{slug} #{number} {info.get('title', '')}\n{info.get('headRefName')} -> "
+                                  f"{info['baseRefName']} ({method})")
+        return github.pr_merge(slug, number, method, delete_branch)
 
     # ------------------------------------------------------------ git tools
 

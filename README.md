@@ -73,6 +73,11 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gh_variables_list(repo?)` | GitHub | The repo's Actions variables (host `gh`) |
 | `gh_variable_set(name, value, repo?)` | GitHub write | An Actions **variable** (never a secret), names allow-listed |
 | `gh_branch_protection(branch, required_checks, require_pr, approvals, repo?)` | GitHub write | Protects an allow-listed branch: checks, PRs, no force push or deletion |
+| `gh_pr_list(state)`, `gh_pr_view(number, diff?)` | GitHub | PRs of the session repo: checks, reviews, comments, files, patch |
+| `gh_pr_create(head, title, body, base?, draft?)` | GitHub | Opens a PR from a pushed branch (on by default, like `git_push`) |
+| `gh_pr_comment(number, body)` | GitHub | Comments on a PR (on by default) |
+| `gh_pr_review(number, event, body)` | GitHub write | approve / request_changes / comment. GitHub refuses approving your own PR, and the broker acts as your account |
+| `gh_pr_merge(number, method, delete_branch)` | GitHub write | Merges a mergeable, non-draft PR into an allow-listed base branch; never `--admin` |
 | `git_fetch(branch?, remote, repo?)` | git | `git fetch` into `refs/remotes/<remote>/…`. `repo`: a repo nested in the session folder (a folder of repos), found at startup |
 | `git_pull()` | git | `git pull --ff-only` of the current branch |
 | `git_push(branch, remote, force_with_lease?)` | git | Publishes one branch. Never `main`, `master`, `develop`, `prod(uction)`, `release/*`, `gh-pages` (add more with `protected:`; restrict to `branch_prefixes:`). Force only with an explicit lease |

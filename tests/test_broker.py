@@ -266,7 +266,9 @@ def _repos(tmp_path):
 def test_git_only_broker_offers_only_git_tools(tmp_path):
     _, work = _repos(tmp_path)
     # writes are fail-closed: without a policy only the read of the repo's GitHub variables shows
-    assert _Broker(None, _load_policy(None), work).tools() == ["gh_variables_list", "git_fetch", "git_pull", "git_push"]
+    assert _Broker(None, _load_policy(None), work).tools() == [
+        "gh_pr_comment", "gh_pr_create", "gh_pr_list", "gh_pr_view", "gh_variables_list",
+        "git_fetch", "git_pull", "git_push"]
 
 
 def test_git_push_publishes_a_feature_branch_and_refuses_main(tmp_path):
@@ -482,3 +484,29 @@ def test_web_approver_refuse(monkeypatch):
     t.join(5)
     assert result["r"] == (False, "refused on the approval page")
     web.server.shutdown()
+
+
+def test_gh_pr_merge_only_into_listed_bases_and_when_mergeable(tmp_path, monkeypatch):
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  gh_pr_merge:\n    enabled: true\n    allow_list: [main]\n")
+    broker = _Broker(None, _load_policy(policy), _github_repo(tmp_path))
+    state = {"baseRefName": "main", "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
+             "title": "t", "headRefName": "feat/x"}
+    merged = []
+    monkeypatch.setattr(ghmod, "gh", lambda args, payload=None: {"ok": True, "result": dict(state)})
+    monkeypatch.setattr(ghmod, "pr_merge", lambda *a: merged.append(a) or {"ok": True})
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    assert broker.tool("gh_pr_merge")(7)["ok"] and merged == [("acme/svc", 7, "squash", True)]
+    state["mergeable"] = "CONFLICTING"
+    out = broker.tool("gh_pr_merge")(7)
+    assert out["ok"] is False and "not mergeable" in out["error"]
+    state.update(mergeable="MERGEABLE", baseRefName="release/1")
+    out = broker.tool("gh_pr_merge")(7)
+    assert out["ok"] is False and "allow_list" in out["error"]
+
+
+def test_gh_pr_review_is_off_without_policy(tmp_path):
+    broker = _Broker(None, _load_policy(None), _github_repo(tmp_path))
+    out = broker.tool("gh_pr_review")(3, "approve")
+    assert out["ok"] is False and "not enabled" in out["error"]

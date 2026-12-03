@@ -48,13 +48,18 @@ DANGEROUS_TOOLS = {
     "tf_apply",
     "gh_variable_set",
     "gh_branch_protection",
+    "gh_pr_review",
+    "gh_pr_merge",
 }
 # git on the session's repo, with the host's credentials. On unless `enabled: false`; git_push
 # never touches a protected branch (main, master, release/*…) and forces only with a lease.
 GIT_TOOLS = {"git_fetch", "git_pull", "git_push"}
 # The GitHub settings of the session's repos, with the host's `gh`. Offered in every session
 # (dev too: they are repo settings, not cloud access); the writes are DANGEROUS_TOOLS above.
-GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection"}
+# gh_pr_create / gh_pr_comment are on (like git_push: nothing ships); reviews and merges are
+# DANGEROUS_TOOLS (merge only into allow-listed base branches, never --admin).
+GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection",
+            "gh_pr_list", "gh_pr_view", "gh_pr_create", "gh_pr_comment", "gh_pr_review", "gh_pr_merge"}
 GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS
 TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS
 

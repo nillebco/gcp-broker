@@ -95,7 +95,7 @@ def cmd_serve(args) -> int:
     drive = None
     if args.gdrive_token:
         from .gdrive import Drive
-        drive = Drive(Path(args.gdrive_token), args.gdrive_app_id)
+        drive = Drive(Path(args.gdrive_token), args.gdrive_app_id, sheets=args.sheet or [])
     broker = Broker(None if args.git_only else load_tenant(args.tenant), policy, repo, drive)
     gits = broker.git_repos()  # pin the remotes now, before the agent can touch .git/config
     print(f"git repos: {', '.join(sorted(gits)) or 'none'}")
@@ -134,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=8775)
     p.add_argument("--gdrive-token", help="gdrive token file: adds gdrive_pick/list/export (the Drive files the human picks)")
     p.add_argument("--gdrive-app-id", help="Cloud project number of gdrive's OAuth client, for the Picker")
+    p.add_argument("--sheet", action="append", help="a spreadsheet id sheet_read/sheet_write may use (repeatable; "
+                   "needs --gdrive-token, and the sheet picked once)")
     p.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)

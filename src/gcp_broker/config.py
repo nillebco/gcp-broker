@@ -65,8 +65,11 @@ GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection",
 # Google Drive files the human picks (office sessions, serve --gdrive-token): gdrive's drive.file
 # permission reaches only the files picked in the Picker on the host, so no approval is needed.
 GDRIVE_TOOLS = {"gdrive_pick", "gdrive_list", "gdrive_export"}
-GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS - GIT_TOOLS - GDRIVE_TOOLS
-TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS | GDRIVE_TOOLS
+# The spreadsheets the host pins (serve --sheet ID): read freely, every write approved by the human
+# on the host whatever the policy says (an office session has no repo policy to enable it).
+SHEET_TOOLS = {"sheet_read", "sheet_append", "sheet_write"}
+GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS - GIT_TOOLS - GDRIVE_TOOLS - SHEET_TOOLS
+TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS | GDRIVE_TOOLS | SHEET_TOOLS
 
 
 class PolicyError(Exception):

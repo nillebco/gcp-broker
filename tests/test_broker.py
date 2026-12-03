@@ -595,3 +595,60 @@ def test_gdrive_refuses_bad_input(tmp_path, monkeypatch):
     broker = Broker(None, load_policy(None), work, drive)
     assert broker.tool("gdrive_export")("../../etc/passwd")["ok"] is False
     assert broker.tool("gdrive_list")(None, "yesterday")["ok"] is False
+
+
+FAKE_SHEETS = r'''#!/bin/sh
+printf '%s\n' "$@" >> "$GDRIVE_ARGS"
+case "$1" in
+  sheet-read)   cat "$SHEET_STATE" ;;
+  sheet-append) echo '{"updatedRange": "Tracker!A43:N43", "updatedRows": 1}' ;;
+  sheet-write)  echo '{"updatedRange": "Tracker!J42", "updatedCells": 1}' ;;
+esac
+'''
+
+
+def _sheet_broker(tmp_path, monkeypatch, sheets=("1E3rJteHgCQVHrBbzEA9x6ellHJrsnrVNVVdWUIAhOJo",)):
+    from gcp_broker.gdrive import Drive
+
+    exe = tmp_path / "gdrive"
+    exe.write_text(FAKE_SHEETS)
+    exe.chmod(0o755)
+    token = tmp_path / "token.json"
+    token.write_text("{}")
+    state = tmp_path / "state.json"
+    state.write_text('{"range": "Tracker!J42", "values": [["Open"]]}')
+    monkeypatch.setenv("GDRIVE_ARGS", str(tmp_path / "argv"))
+    monkeypatch.setenv("SHEET_STATE", str(state))
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    _, work = _repos(tmp_path)
+    return Broker(None, load_policy(None), work, Drive(token, None, str(exe), list(sheets))), state
+
+
+def test_sheet_tools_only_with_a_pinned_sheet(tmp_path, monkeypatch):
+    broker, _ = _sheet_broker(tmp_path, monkeypatch)
+    assert {"sheet_read", "sheet_append", "sheet_write"} <= set(broker.tools())
+    (tmp_path / "b").mkdir()
+    bare, _ = _sheet_broker(tmp_path / "b", monkeypatch, sheets=())
+    assert "sheet_read" not in bare.tools()
+
+
+def test_sheet_refuses_other_spreadsheets_and_bad_ranges(tmp_path, monkeypatch):
+    broker, _ = _sheet_broker(tmp_path, monkeypatch)
+    assert broker.tool("sheet_read")("Team!A:C", "1OtherSpreadsheetIdXYZ")["ok"] is False
+    assert broker.tool("sheet_read")("Team!A:C; DROP")["ok"] is False
+    assert broker.tool("sheet_read")("Team!A:C")["values"] == [["Open"]]
+
+
+def test_sheet_write_refuses_when_cells_changed(tmp_path, monkeypatch):
+    broker, state = _sheet_broker(tmp_path, monkeypatch)
+    assert broker.tool("sheet_write")("Tracker!J42", [["Done"]], [["Open"]])["ok"] is True
+    state.write_text('{"range": "Tracker!J42", "values": [["Dropped"]]}')
+    refused = broker.tool("sheet_write")("Tracker!J42", [["Done"]], [["Open"]])
+    assert refused["ok"] is False and "changed since you read it" in refused["error"]
+
+
+def test_sheet_append_adds_rows(tmp_path, monkeypatch):
+    broker, _ = _sheet_broker(tmp_path, monkeypatch)
+    out = broker.tool("sheet_append")("Tracker!A:N", [["", "", "Internal", "Action", "=HYPERLINK()"]])
+    assert out["ok"] is True and out["updatedRows"] == 1

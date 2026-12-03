@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import approvals, gcloud, git, github, terraform
-from .config import GCP_TOOLS, GDRIVE_TOOLS, GH_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
+from .config import GCP_TOOLS, GDRIVE_TOOLS, GH_TOOLS, GIT_TOOLS, SHEET_TOOLS, Policy, PolicyError, Tenant
 
 AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
 
@@ -50,6 +50,11 @@ Picker in the human's browser on the host and waits until they select files (tel
 gdrive_list(name, since) lists what was picked, newest first; gdrive_export(file_id) returns a Google
 Doc as Markdown. Nothing else in their Drive is reachable. Keep exported text out of the repo
 unless the human asks to file it.
+Pinned spreadsheets (when offered): sheet_read(range, spreadsheet_id?) returns the cells as displayed;
+sheet_append(range, values) adds rows (new items: never compute a "first empty row" yourself);
+sheet_write(range, values, expect) overwrites cells, refused if they changed since you read them.
+Both ask the human on the host first. The first
+spreadsheet is the default. If a read is refused as not found, ask the human to gdrive_pick it once.
 """
 
 
@@ -66,6 +71,8 @@ class Broker:
 
     def tools(self) -> list[str]:
         offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS | GH_TOOLS | (GDRIVE_TOOLS if self.drive else set())
+        if self.drive and self.drive.sheets:
+            offered |= SHEET_TOOLS
         return sorted(t for t in offered if self.policy.enabled(t))
 
     # ------------------------------------------------------------ plumbing
@@ -385,6 +392,63 @@ class Broker:
         """A picked Google Doc as Markdown (text capped at 200k characters)."""
         self._gate("gdrive_export", file_id)
         return self.drive.export(file_id)
+
+    def sheet_read(self, range: str, spreadsheet_id: Optional[str] = None) -> dict:
+        """Read an A1 range of a pinned spreadsheet (e.g. "Team!A:C", "Tracker!A:O"), as displayed.
+        `spreadsheet_id`: default the session's first pinned spreadsheet."""
+        sid = self.drive.sheet(spreadsheet_id)
+        self.drive.check_range(range)
+        self._gate("sheet_read", f"{sid} {range}")
+        return self.drive.sheet_read(sid, range)
+
+    def _approve_sheet(self, tool: str, sid: str, range: str, rows: list[list]) -> None:
+        self.policy.reload_if_changed()
+        if self.policy.rule(tool).get("enabled", True) is False:
+            raise PolicyError(f"{tool} is disabled by this repo's approved policy")
+        table = "\n".join(" | ".join("" if v is None else str(v) for v in row) for row in rows)
+        ok, why = approvals.approve(self.name, tool, f"spreadsheet {sid}\nrange {range}\n\n{table}")
+        if not ok:
+            raise PolicyError(f"{tool}: {why}")
+
+    def sheet_append(self, range: str, values: list[list], spreadsheet_id: Optional[str] = None) -> dict:
+        """Add rows after the last row of a table (e.g. "Tracker!A:N"). Google places them, so two
+        people adding rows at once never overwrite each other: use this for new rows, never
+        sheet_write on a computed "first empty row". Leave generated cells (IDs) blank if the sheet's
+        own script stamps them. The human approves on the host first."""
+        sid = self.drive.sheet(spreadsheet_id)
+        self.drive.check_range(range)
+        rows = self.drive.check_values(values)
+        self._approve_sheet("sheet_append", sid, range, rows)
+        return self.drive.sheet_append(sid, range, rows)
+
+    def sheet_write(self, range: str, values: list[list], expect: Optional[list[list]] = None,
+                    spreadsheet_id: Optional[str] = None) -> dict:
+        """Overwrite existing cells (e.g. an item's Status), as if typed; text starting with = + - @
+        stays text. `expect`: the cells as you last read them (sheet_read's values for this range);
+        if someone changed them since, the write is refused: re-read and retry. The human approves
+        every write on the host first."""
+        sid = self.drive.sheet(spreadsheet_id)
+        self.drive.check_range(range)
+        rows = self.drive.check_values(values)
+        def unchanged() -> Optional[dict]:
+            if expect is None:
+                return None
+            current = self.drive.sheet_read(sid, range)
+            if not current.get("ok"):
+                return current
+            norm = lambda table: [[("" if v is None else str(v)) for v in row] for row in (table or [])]  # noqa: E731
+            if norm(current.get("values")) != norm(expect):
+                raise PolicyError(f"{range} changed since you read it (now {current.get('values')}): re-read and retry")
+            return None
+
+        failed = unchanged()  # before asking the human, and again after: approval can take minutes
+        if failed:
+            return failed
+        self._approve_sheet("sheet_write", sid, range, rows)
+        failed = unchanged()
+        if failed:
+            return failed
+        return self.drive.sheet_write(sid, range, rows)
 
     def tool(self, name: str):
         """The bound method, wrapped so a refusal or failure is the result, and every call is audited."""

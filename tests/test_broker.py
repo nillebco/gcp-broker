@@ -237,3 +237,106 @@ def test_tf_apply_needs_allow_list_and_approval(tenant, calls, tmp_path, monkeyp
     assert calls[-1]["argv"][:2] == ["terraform", "apply"]
     assert apply(plan_id=plan_id)["ok"] is False  # a plan applies once
     assert apply(plan_id="../../etc")["ok"] is False
+
+
+# ---------------------------------------------------------------- git tools
+
+import subprocess as _sp
+
+from gcp_broker import git as gitmod
+from gcp_broker.config import load_policy as _load_policy
+from gcp_broker.server import Broker as _Broker
+
+
+def _g(cwd, *args):
+    _sp.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+def _repos(tmp_path):
+    remote = tmp_path / "remote.git"
+    _sp.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    work = tmp_path / "work"
+    _sp.run(["git", "clone", "-q", str(remote), str(work)], check=True, capture_output=True)
+    _g(work, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init")
+    _g(work, "push", "-q", "origin", "HEAD:main")
+    return remote, work
+
+
+def test_git_only_broker_offers_only_git_tools(tmp_path):
+    _, work = _repos(tmp_path)
+    assert _Broker(None, _load_policy(None), work).tools() == ["git_fetch", "git_pull", "git_push"]
+
+
+def test_git_push_publishes_a_feature_branch_and_refuses_main(tmp_path):
+    remote, work = _repos(tmp_path)
+    broker = _Broker(None, _load_policy(None), work)
+    _g(work, "checkout", "-q", "-b", "feat/items")
+    _g(work, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x")
+    out = broker.tool("git_push")("feat/items")
+    assert out["ok"], out
+    assert _sp.run(["git", "-C", str(remote), "rev-parse", "feat/items"], capture_output=True).returncode == 0
+    refused = broker.tool("git_push")("main")
+    assert refused["ok"] is False and "protected" in refused["error"]
+    refused = broker.tool("git_push")("release/1.0")
+    assert refused["ok"] is False and "protected" in refused["error"]
+
+
+def test_git_push_force_needs_a_lease(tmp_path):
+    _, work = _repos(tmp_path)
+    broker = _Broker(None, _load_policy(None), work)
+    _g(work, "checkout", "-q", "-b", "feat/x")
+    out = broker.tool("git_push")("feat/x", force_with_lease="+feat/x")
+    assert out["ok"] is False and "force_with_lease" in out["error"]
+
+
+def test_git_branch_prefixes_from_policy(tmp_path):
+    _, work = _repos(tmp_path)
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  git_push:\n    branch_prefixes: [agent/]\n")
+    broker = _Broker(None, _load_policy(policy), work)
+    _g(work, "checkout", "-q", "-b", "feat/y")
+    out = broker.tool("git_push")("feat/y")
+    assert out["ok"] is False and "branch_prefixes" in out["error"]
+
+
+def test_git_refuses_a_repo_with_command_config(tmp_path):
+    _, work = _repos(tmp_path)
+    broker = _Broker(None, _load_policy(None), work)
+    broker._repo_git()
+    _g(work, "config", "core.sshCommand", "touch /tmp/pwned")
+    out = broker.tool("git_fetch")()
+    assert out["ok"] is False and "core.sshcommand" in out["error"].lower()
+
+
+def test_git_refuses_a_repointed_origin(tmp_path):
+    _, work = _repos(tmp_path)
+    broker = _Broker(None, _load_policy(None), work)
+    broker._repo_git()
+    _g(work, "remote", "set-url", "origin", str(tmp_path / "elsewhere.git"))
+    out = broker.tool("git_fetch")()
+    assert out["ok"] is False and "changed" in out["error"]
+
+
+def test_git_never_runs_repo_hooks(tmp_path):
+    _, work = _repos(tmp_path)
+    marker = tmp_path / "hook-ran"
+    hook = work / ".git" / "hooks" / "pre-push"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    broker = _Broker(None, _load_policy(None), work)
+    _g(work, "checkout", "-q", "-b", "feat/z")
+    assert broker.tool("git_push")("feat/z")["ok"]
+    assert not marker.exists()
+
+
+def test_git_fetch_and_pull(tmp_path):
+    _, work = _repos(tmp_path)
+    broker = _Broker(None, _load_policy(None), work)
+    assert broker.tool("git_fetch")("main")["ok"]
+    assert broker.tool("git_pull")()["ok"]
+
+
+def test_remote_home_parsing():
+    assert gitmod._home("https://github.com/a/b.git") == "github.com"
+    assert gitmod._home("git@github.com:a/b.git") == "github.com"
+    assert gitmod._home("ssh://git@github.com/a/b") == "github.com"

@@ -4,6 +4,7 @@
   gcp-broker status --tenant acme                 can the broker mint a token for it?
   gcp-broker policy approve --repo .             approve the repo's broker.yaml (origin/main by default)
   gcp-broker serve  --tenant acme --repo . [--port 8775]
+  gcp-broker serve  --git-only --repo .            git fetch/pull/push only (dev sessions)
 """
 
 from __future__ import annotations
@@ -86,9 +87,16 @@ def cmd_serve(args) -> int:
         check_outside(policy_path, repo)
         policy = load_policy(policy_path)
     else:
-        print(f"no approved policy at {policy_path}: read-only tools only (run `gcp-broker policy approve`)")
+        print(f"no approved policy at {policy_path}: read tools and git only (run `gcp-broker policy approve`)")
         policy = load_policy(None)
-    serve(Broker(load_tenant(args.tenant), policy, repo), port=args.port)
+    if bool(args.tenant) == args.git_only:
+        raise SystemExit("serve needs --tenant NAME (Google Cloud and git tools) or --git-only (git tools)")
+    broker = Broker(None if args.git_only else load_tenant(args.tenant), policy, repo)
+    try:  # pin the remotes now, before the agent can touch .git/config
+        broker._repo_git()
+    except Exception as error:  # noqa: BLE001
+        print(f"git tools will refuse: {error}")
+    serve(broker, port=args.port)
     return 0
 
 
@@ -113,8 +121,9 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--candidate", help="a policy file to propose instead of <ref>:broker.yaml")
     a.set_defaults(func=cmd_policy_approve)
 
-    p = sub.add_parser("serve", help="serve the MCP broker for one tenant and one repo")
-    p.add_argument("--tenant", required=True)
+    p = sub.add_parser("serve", help="serve the MCP broker for one tenant (or git only) and one repo")
+    p.add_argument("--tenant")
+    p.add_argument("--git-only", action="store_true", help="no Google Cloud tools: git fetch/pull/push only")
     p.add_argument("--repo", default=".")
     p.add_argument("--policy", help="approved policy file (default ~/.config/gcp-broker/approved/<repo>.yaml)")
     p.add_argument("--port", type=int, default=8775)

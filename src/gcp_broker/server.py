@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import approvals, gcloud, terraform
-from .config import DANGEROUS_TOOLS, Policy, PolicyError, Tenant
+from . import approvals, gcloud, git, terraform
+from .config import GCP_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
 
 AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
 
@@ -30,17 +30,33 @@ asks the human. Builds and deploys (gcp_build_submit, gcp_run_deploy, gcp_run_jo
 to the targets in the repo's approved broker policy and each asks the human on the host.
 A refusal comes back as {"ok": false, "error": ...}: report it, do not look for a way around it.
 """
+GIT_INSTRUCTIONS = """\
+git for this repo, run on the host with the host's credentials. The box has none: use git_fetch,
+git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
+rebase locally as usual. git_push publishes one branch, never main/master/release/*: push a
+feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
+"""
 
 
 class Broker:
-    def __init__(self, tenant: Tenant, policy: Policy, repo: Path):
+    def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path):
+        """`tenant` None: a git-only broker (dev sessions), no Google Cloud tools."""
         self.tenant, self.policy, self.repo = tenant, policy, repo.resolve()
+        self._git: Optional[git.Git] = None
+
+    @property
+    def name(self) -> str:
+        return self.tenant.name if self.tenant else "git"
+
+    def tools(self) -> list[str]:
+        offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS
+        return sorted(t for t in offered if self.policy.enabled(t))
 
     # ------------------------------------------------------------ plumbing
 
     def _audit(self, tool: str, args: dict[str, Any], outcome: str) -> None:
         AUDIT.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tenant": self.tenant.name,
+        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tenant": self.name,
                  "repo": str(self.repo), "tool": tool, "args": args, "outcome": outcome}
         with AUDIT.open("a") as fh:
             fh.write(json.dumps(entry) + "\n")
@@ -50,7 +66,7 @@ class Broker:
         if not self.policy.enabled(tool):
             raise PolicyError(f"{tool} is not enabled by this repo's approved policy")
         if self.policy.needs_approval(tool):
-            ok, why = approvals.approve(self.tenant.name, tool, details)
+            ok, why = approvals.approve(self.name, tool, details)
             if not ok:
                 raise PolicyError(f"{tool}: {why}")
 
@@ -165,6 +181,35 @@ class Broker:
         self._gate("gcp_secret_grant_accessor", f"{name}\n-> {member}")
         return gcloud.secret_grant_accessor(self.tenant, name, member, project)
 
+    # ------------------------------------------------------------ git tools
+
+    def _repo_git(self) -> git.Git:
+        if self._git is None:
+            self._git = git.Git(self.repo)
+        return self._git
+
+    def git_fetch(self, branch: Optional[str] = None, remote: str = "origin") -> dict:
+        """Use this instead of `git fetch` (the box has no git credentials). Updates refs/remotes/<remote>/*
+        (or one branch); no local branch changes. Then rebase or merge locally, e.g. `git rebase origin/main`."""
+        self._gate("git_fetch", f"{remote} {branch or '*'}")
+        return self._repo_git().fetch(branch, remote)
+
+    def git_pull(self) -> dict:
+        """Use this instead of `git pull`: fast-forward the current branch from its upstream (--ff-only).
+        Diverged or dirty: it fails; git_fetch and rebase locally instead."""
+        self._gate("git_pull", "")
+        return self._repo_git().pull()
+
+    def git_push(self, branch: str, remote: str = "origin", force_with_lease: Optional[str] = None) -> dict:
+        """Use this instead of `git push`: publish local `branch` to `remote` under the same name.
+        Never main/master/develop/release/*. force_with_lease: "refs/heads/<branch>:<expected full commit id>"
+        to rewrite a branch you pushed before; no other force."""
+        self._gate("git_push", branch)
+        rule = self.policy.rule("git_push")
+        prefixes = [str(p) for p in rule.get("branch_prefixes") or []]
+        protected = git.PROTECTED + [str(p) for p in rule.get("protected") or []]
+        return self._repo_git().push(branch, remote, force_with_lease, prefixes, protected)
+
     # ------------------------------------------------------------ wiring
 
     def tool(self, name: str):
@@ -216,27 +261,26 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
         allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "host.docker.internal:*",
                        "host.microsandbox.internal:*"],
     )
+    instructions = (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS
     try:  # mcp 2.x
         from mcp.server.mcpserver import MCPServer
 
         auth = AuthSettings(issuer_url=url, resource_server_url=url, validate_token_resource=False)
-        mcp = MCPServer(f"gcp-{broker.tenant.name}", instructions=INSTRUCTIONS,
+        mcp = MCPServer(f"gcp-{broker.name}", instructions=instructions,
                         token_verifier=_Verifier(bearer), auth=auth)
         run_kwargs = {"host": host, "port": port, "transport_security": security}
     except ImportError:  # mcp 1.x
         from mcp.server.fastmcp import FastMCP
 
         auth = AuthSettings(issuer_url=url, resource_server_url=url)
-        mcp = FastMCP(f"gcp-{broker.tenant.name}", instructions=INSTRUCTIONS, host=host, port=port,
+        mcp = FastMCP(f"gcp-{broker.name}", instructions=instructions, host=host, port=port,
                       token_verifier=_Verifier(bearer), auth=auth, transport_security=security)
         run_kwargs = {}
 
-    listed = []
-    for name in sorted(DANGEROUS_TOOLS | {"gcp_query", "gcp_logs_read", "gcp_rest_get", "bq_query",
-                                          "tf_plan", "tf_show", "tf_output"}):
-        if broker.policy.enabled(name):
-            mcp.tool()(broker.tool(name))
-            listed.append(name)
-    print(f"gcp-broker [{broker.tenant.name}] as {broker.tenant.account} on {url}/mcp, repo {broker.repo}", flush=True)
+    listed = broker.tools()
+    for name in listed:
+        mcp.tool()(broker.tool(name))
+    who = f"as {broker.tenant.account}" if broker.tenant else "git only"
+    print(f"gcp-broker [{broker.name}] {who} on {url}/mcp, repo {broker.repo}", flush=True)
     print(f"tools: {', '.join(listed)}", flush=True)
     mcp.run(transport="streamable-http", **run_kwargs)

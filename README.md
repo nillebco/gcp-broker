@@ -43,6 +43,9 @@ gcp-broker policy approve --repo .
 # what a launcher does per session (see examples/varda/vgcp)
 GCP_BROKER_BEARER_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))') \
   gcp-broker serve --tenant acme --repo . --port 8775
+
+# a dev session: no Google Cloud, only git fetch/pull/push with the host's credentials
+GCP_BROKER_BEARER_TOKEN=… gcp-broker serve --git-only --repo . --port 8776
 ```
 
 The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <token>`:
@@ -66,6 +69,15 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gcp_workflow_run(name, data)` | write | Runs an allow-listed Workflow |
 | `gcp_secret_create(name)` | write | Creates an **empty** secret; a human adds the value |
 | `gcp_secret_grant_accessor(name, member)` | write | `secretAccessor` for an allow-listed SA on an allow-listed secret |
+| `git_fetch(branch?, remote)` | git | `git fetch` of the session repo into `refs/remotes/<remote>/…` |
+| `git_pull()` | git | `git pull --ff-only` of the current branch |
+| `git_push(branch, remote, force_with_lease?)` | git | Publishes one branch. Never `main`, `master`, `develop`, `prod(uction)`, `release/*`, `gh-pages` (add more with `protected:`; restrict to `branch_prefixes:`). Force only with an explicit lease |
+
+The git tools run the host's git with the host's credentials (credential helper, ssh agent), so
+the box needs none. The repo is writable by the agent, so every call disables hooks and
+fsmonitor, refuses a repo whose `.git/config` sets anything that names a command (or a remote on
+another host than origin's), and refuses remotes changed since the broker started. They are on
+unless the policy says `enabled: false`, and need no approval.
 
 **Host-only, never exposed:** `gcloud auth *`, service-account key creation, project IAM
 bindings, `secrets versions access`, `services enable`, anything not in the lists above.

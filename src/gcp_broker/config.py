@@ -46,7 +46,11 @@ DANGEROUS_TOOLS = {
     "gcp_secret_grant_accessor",
     "tf_apply",
 }
-TOOLS = SAFE_TOOLS | DANGEROUS_TOOLS
+# git on the session's repo, with the host's credentials. On unless `enabled: false`; git_push
+# never touches a protected branch (main, master, release/*…) and forces only with a lease.
+GIT_TOOLS = {"git_fetch", "git_pull", "git_push"}
+GCP_TOOLS = SAFE_TOOLS | DANGEROUS_TOOLS
+TOOLS = GCP_TOOLS | GIT_TOOLS
 
 
 class PolicyError(Exception):

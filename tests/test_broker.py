@@ -302,7 +302,7 @@ def test_git_branch_prefixes_from_policy(tmp_path):
 def test_git_refuses_a_repo_with_command_config(tmp_path):
     _, work = _repos(tmp_path)
     broker = _Broker(None, _load_policy(None), work)
-    broker._repo_git()
+    broker.git_repos()
     _g(work, "config", "core.sshCommand", "touch /tmp/pwned")
     out = broker.tool("git_fetch")()
     assert out["ok"] is False and "core.sshcommand" in out["error"].lower()
@@ -311,7 +311,7 @@ def test_git_refuses_a_repo_with_command_config(tmp_path):
 def test_git_refuses_a_repointed_origin(tmp_path):
     _, work = _repos(tmp_path)
     broker = _Broker(None, _load_policy(None), work)
-    broker._repo_git()
+    broker.git_repos()
     _g(work, "remote", "set-url", "origin", str(tmp_path / "elsewhere.git"))
     out = broker.tool("git_fetch")()
     assert out["ok"] is False and "changed" in out["error"]
@@ -340,3 +340,20 @@ def test_remote_home_parsing():
     assert gitmod._home("https://github.com/a/b.git") == "github.com"
     assert gitmod._home("git@github.com:a/b.git") == "github.com"
     assert gitmod._home("ssh://git@github.com/a/b") == "github.com"
+
+
+def test_git_tools_in_a_folder_of_repos(tmp_path):
+    _, work = _repos(tmp_path)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    work.rename(folder / "svc")
+    broker = _Broker(None, _load_policy(None), folder)
+    assert broker.tool("git_fetch")("main", repo="svc")["ok"]
+    out = broker.tool("git_fetch")("main")
+    assert out["ok"] is False and "svc" in out["error"]
+    out = broker.tool("git_fetch")("main", repo="../elsewhere")
+    assert out["ok"] is False and "not a git repo the broker found" in out["error"]
+    (folder / "late").mkdir()
+    _g(folder / "late", "init", "-q")
+    out = broker.tool("git_fetch")(repo="late")
+    assert out["ok"] is False

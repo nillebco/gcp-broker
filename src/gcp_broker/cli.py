@@ -92,10 +92,10 @@ def cmd_serve(args) -> int:
     if bool(args.tenant) == args.git_only:
         raise SystemExit("serve needs --tenant NAME (Google Cloud and git tools) or --git-only (git tools)")
     broker = Broker(None if args.git_only else load_tenant(args.tenant), policy, repo)
-    try:  # pin the remotes now, before the agent can touch .git/config
-        broker._repo_git()
-    except Exception as error:  # noqa: BLE001
-        print(f"git tools will refuse: {error}")
+    gits = broker.git_repos()  # pin the remotes now, before the agent can touch .git/config
+    print(f"git repos: {', '.join(sorted(gits)) or 'none'}")
+    for key, why in broker.git_refused.items():
+        print(f"git tools refuse {key}: {why}")
     serve(broker, port=args.port)
     return 0
 

@@ -33,7 +33,7 @@ A refusal comes back as {"ok": false, "error": ...}: report it, do not look for 
 GIT_INSTRUCTIONS = """\
 git for this repo, run on the host with the host's credentials. The box has none: use git_fetch,
 git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
-rebase locally as usual. git_push publishes one branch, never main/master/release/*: push a
+rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*: push a
 feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
 """
 
@@ -42,7 +42,7 @@ class Broker:
     def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path):
         """`tenant` None: a git-only broker (dev sessions), no Google Cloud tools."""
         self.tenant, self.policy, self.repo = tenant, policy, repo.resolve()
-        self._git: Optional[git.Git] = None
+        self._gits: Optional[dict[str, git.Git]] = None
 
     @property
     def name(self) -> str:
@@ -183,32 +183,54 @@ class Broker:
 
     # ------------------------------------------------------------ git tools
 
-    def _repo_git(self) -> git.Git:
-        if self._git is None:
-            self._git = git.Git(self.repo)
-        return self._git
+    def git_repos(self) -> dict[str, git.Git]:
+        """The session repo and the repos nested in it, found (and their remotes pinned) once, at startup.
+        Keyed by path relative to the session repo ("." for itself); a repo that fails the safety check is left out."""
+        if self._gits is None:
+            self._gits, self.git_refused = {}, {}
+            candidates = ([self.repo] if (self.repo / ".git").exists() else []) + git.nested_repos(self.repo)
+            for path in candidates:
+                key = "." if path == self.repo else str(path.relative_to(self.repo))
+                try:
+                    self._gits[key] = git.Git(path)
+                except PolicyError as error:
+                    self.git_refused[key] = str(error)
+        return self._gits
 
-    def git_fetch(self, branch: Optional[str] = None, remote: str = "origin") -> dict:
+    def _repo_git(self, repo: Optional[str]) -> git.Git:
+        gits = self.git_repos()
+        key = (repo or ".").strip("/") or "."
+        if key in gits:
+            return gits[key]
+        if key in self.git_refused:
+            raise PolicyError(self.git_refused[key])
+        if key == ".":
+            raise PolicyError(f"the session folder is not a git repo; pass repo= one of: {', '.join(sorted(gits)) or 'none found'}")
+        raise PolicyError(f"{repo!r} is not a git repo the broker found at startup; known: {', '.join(sorted(gits)) or 'none'}")
+
+    def git_fetch(self, branch: Optional[str] = None, remote: str = "origin", repo: Optional[str] = None) -> dict:
         """Use this instead of `git fetch` (the box has no git credentials). Updates refs/remotes/<remote>/*
-        (or one branch); no local branch changes. Then rebase or merge locally, e.g. `git rebase origin/main`."""
-        self._gate("git_fetch", f"{remote} {branch or '*'}")
-        return self._repo_git().fetch(branch, remote)
+        (or one branch); no local branch changes. Then rebase or merge locally, e.g. `git rebase origin/main`.
+        `repo`: a repo nested in the session folder, as a relative path (e.g. "fieldpulse-etl"); default the folder itself."""
+        self._gate("git_fetch", f"{repo or '.'} {remote} {branch or '*'}")
+        return self._repo_git(repo).fetch(branch, remote)
 
-    def git_pull(self) -> dict:
+    def git_pull(self, repo: Optional[str] = None) -> dict:
         """Use this instead of `git pull`: fast-forward the current branch from its upstream (--ff-only).
-        Diverged or dirty: it fails; git_fetch and rebase locally instead."""
-        self._gate("git_pull", "")
-        return self._repo_git().pull()
+        Diverged or dirty: it fails; git_fetch and rebase locally instead. `repo`: as for git_fetch."""
+        self._gate("git_pull", repo or ".")
+        return self._repo_git(repo).pull()
 
-    def git_push(self, branch: str, remote: str = "origin", force_with_lease: Optional[str] = None) -> dict:
+    def git_push(self, branch: str, remote: str = "origin", force_with_lease: Optional[str] = None,
+                 repo: Optional[str] = None) -> dict:
         """Use this instead of `git push`: publish local `branch` to `remote` under the same name.
         Never main/master/develop/release/*. force_with_lease: "refs/heads/<branch>:<expected full commit id>"
-        to rewrite a branch you pushed before; no other force."""
-        self._gate("git_push", branch)
+        to rewrite a branch you pushed before; no other force. `repo`: as for git_fetch."""
+        self._gate("git_push", f"{repo or '.'} {branch}")
         rule = self.policy.rule("git_push")
         prefixes = [str(p) for p in rule.get("branch_prefixes") or []]
         protected = git.PROTECTED + [str(p) for p in rule.get("protected") or []]
-        return self._repo_git().push(branch, remote, force_with_lease, prefixes, protected)
+        return self._repo_git(repo).push(branch, remote, force_with_lease, prefixes, protected)
 
     # ------------------------------------------------------------ wiring
 

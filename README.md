@@ -69,7 +69,7 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gcp_workflow_run(name, data)` | write | Runs an allow-listed Workflow |
 | `gcp_secret_create(name)` | write | Creates an **empty** secret; a human adds the value |
 | `gcp_secret_grant_accessor(name, member)` | write | `secretAccessor` for an allow-listed SA on an allow-listed secret |
-| `git_fetch(branch?, remote)` | git | `git fetch` of the session repo into `refs/remotes/<remote>/…` |
+| `git_fetch(branch?, remote, repo?)` | git | `git fetch` into `refs/remotes/<remote>/…`. `repo`: a repo nested in the session folder (a folder of repos), found at startup |
 | `git_pull()` | git | `git pull --ff-only` of the current branch |
 | `git_push(branch, remote, force_with_lease?)` | git | Publishes one branch. Never `main`, `master`, `develop`, `prod(uction)`, `release/*`, `gh-pages` (add more with `protected:`; restrict to `branch_prefixes:`). Force only with an explicit lease |
 

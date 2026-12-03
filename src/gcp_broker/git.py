@@ -109,6 +109,27 @@ def check_repo(repo: Path) -> None:
                           "will not run host git with. Remove them on the host (git config --unset …) and retry.")
 
 
+SKIP = {"node_modules", ".venv", "venv", ".terraform", "__pycache__", "dist", "build"}
+
+
+def nested_repos(root: Path, depth: int = 2) -> list[Path]:
+    """Git repos (a `.git` directory) under `root`, `depth` levels down: a folder of repos."""
+    found, level = [], [root]
+    for _ in range(depth):
+        below = []
+        for parent in level:
+            try:
+                entries = sorted(parent.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") or entry.name in SKIP or entry.is_symlink() or not entry.is_dir():
+                    continue
+                (found if (entry / ".git").is_dir() else below).append(entry)
+        level = below
+    return found
+
+
 class Git:
     """One repo; remotes pinned at startup, so the agent cannot repoint fetches and pushes."""
 

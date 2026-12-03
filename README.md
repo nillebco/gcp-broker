@@ -99,9 +99,13 @@ picks up a newly approved file on the next call.
 
 ## Approvals
 
-`GCP_BROKER_APPROVER=dialog` (the default on macOS) shows a native dialog on the host with the
-tool, the tenant and what will change (for `tf_apply`, one line per resource). It defaults to
-Refuse and gives up after 3 minutes. `deny` refuses all approvals (headless hosts).
+`GCP_BROKER_APPROVER=web` (the default on macOS): the first pending call opens an approval page
+on `127.0.0.1` in your browser and posts a notification; the page lists every waiting call with
+Approve / Refuse and follows new ones by itself. Boxes can reach the host's loopback, so the page
+lives under a random key that exists only on the host (handed to `open`, never logged); without
+it nothing is shown or decided, and Host/Origin are checked. A call left unanswered for 5 minutes
+is refused. `dialog` shows a native osascript dialog instead; `deny` refuses everything
+(headless hosts).
 
 ## Terraform safety
 

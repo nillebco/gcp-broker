@@ -1,4 +1,5 @@
 import json
+import time
 import subprocess
 from pathlib import Path
 
@@ -420,3 +421,64 @@ def test_github_deployer_only_with_listed_roles(tmp_path, monkeypatch):
                                               ["p@appspot.gserviceaccount.com"])
     assert out["ok"] and calls[0][1:5] == ("acme/svc", "svc-deployer", ["roles/cloudfunctions.developer"],
                                            ["p@appspot.gserviceaccount.com"])
+
+
+# ---------------------------------------------------------------- web approver
+
+import threading as _th
+import urllib.error
+import urllib.request
+
+from gcp_broker import approvals
+
+
+def _http(url, data=None, origin=None):
+    req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
+                                 headers={"Content-Type": "application/json", **({"Origin": origin} if origin else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+
+
+def test_web_approver_needs_the_key_and_the_origin(monkeypatch):
+    web = approvals._WebApprover()
+    monkeypatch.setattr(web, "_announce", lambda *a: None)
+    result = {}
+    t = _th.Thread(target=lambda: result.setdefault("r", web.ask("tgg", "gh_variable_set", "acme/svc\nX = 1")))
+    t.start()
+    base = f"http://127.0.0.1:{web.port}"
+    for _ in range(50):
+        if web.pending:
+            break
+        time.sleep(0.05)
+    assert _http(f"{base}/pending")[0] == 404                       # no key: nothing
+    assert _http(f"{base}/{'x' * 43}/pending")[0] == 404            # wrong key
+    code, body = _http(f"{web.url}pending")
+    items = json.loads(body)
+    assert code == 200 and items[0]["tool"] == "gh_variable_set"
+    assert _http(f"{web.url}decide", {"id": items[0]["id"], "approve": True})[0] == 404   # no Origin
+    assert _http(f"{web.url}decide", {"id": items[0]["id"], "approve": True}, origin="http://evil.test")[0] == 404
+    assert _http(f"{web.url}decide", {"id": items[0]["id"], "approve": True}, origin=base)[0] == 200
+    t.join(5)
+    assert result["r"][0] is True
+    assert json.loads(_http(f"{web.url}pending")[1]) == []
+    web.server.shutdown()
+
+
+def test_web_approver_refuse(monkeypatch):
+    web = approvals._WebApprover()
+    monkeypatch.setattr(web, "_announce", lambda *a: None)
+    result = {}
+    t = _th.Thread(target=lambda: result.setdefault("r", web.ask("tgg", "tf_apply", "plan")))
+    t.start()
+    for _ in range(50):
+        if web.pending:
+            break
+        time.sleep(0.05)
+    item = next(iter(web.pending.values()))
+    _http(f"{web.url}decide", {"id": item.id, "approve": False}, origin=f"http://127.0.0.1:{web.port}")
+    t.join(5)
+    assert result["r"] == (False, "refused on the approval page")
+    web.server.shutdown()

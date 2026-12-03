@@ -31,9 +31,9 @@ def cmd_login(args) -> int:
     tenant.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = os.environ | {"CLOUDSDK_CONFIG": str(tenant.config_dir)}
     flags = ["--no-launch-browser"] if args.manual else []
-    rc = subprocess.call(["gcloud", "auth", "login", tenant.account, "--update-adc", *flags], env=env)
+    rc = subprocess.call([gcloud.exe("gcloud"), "auth", "login", tenant.account, "--update-adc", *flags], env=env)
     if rc == 0:
-        subprocess.call(["gcloud", "config", "set", "project", tenant.default_project], env=env)
+        subprocess.call([gcloud.exe("gcloud"), "config", "set", "project", tenant.default_project], env=env)
     return rc
 
 

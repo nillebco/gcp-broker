@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import urllib.request
 from typing import Any
@@ -66,8 +67,15 @@ REST_DENY = (
 )
 
 
+def exe(name: str) -> str:
+    """A command's full path: on Windows gcloud is gcloud.cmd, which CreateProcess does not find by its bare name."""
+    return shutil.which(name) or name
+
+
 def _env(tenant: Tenant) -> dict[str, str]:
-    keep = ("PATH", "HOME", "LANG", "TMPDIR", "USER")
+    # Windows: gcloud.cmd and its bundled Python need the system variables too.
+    keep = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SystemRoot", "SYSTEMROOT", "windir", "PATHEXT", "COMSPEC",
+            "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env["CLOUDSDK_CONFIG"] = str(tenant.config_dir)
     env["CLOUDSDK_CORE_ACCOUNT"] = tenant.account
@@ -78,6 +86,7 @@ def _env(tenant: Tenant) -> dict[str, str]:
 def run(argv: list[str], tenant: Tenant, timeout: int = TIMEOUT, env_extra: dict[str, str] | None = None,
         cwd: str | None = None) -> dict[str, Any]:
     env = _env(tenant) | (env_extra or {})
+    argv = [exe(argv[0]), *argv[1:]]
     proc = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=timeout, cwd=cwd)
     out = proc.stdout
     try:
@@ -104,7 +113,7 @@ def gcloud(tenant: Tenant, args: list[str], project: str, json_out: bool = True,
 def access_token(tenant: Tenant) -> str:
     """A ~1h token, used host-side only (REST reads, Terraform). Never returned to the agent."""
     proc = subprocess.run(
-        ["gcloud", "auth", "print-access-token", f"--account={tenant.account}"],
+        [exe("gcloud"), "auth", "print-access-token", f"--account={tenant.account}"],
         capture_output=True, text=True, env=_env(tenant), timeout=60,
     )
     if proc.returncode != 0:

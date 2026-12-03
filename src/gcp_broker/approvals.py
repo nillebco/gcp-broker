@@ -1,7 +1,7 @@
 """Human approval for dangerous calls, asked on the HOST, where the box cannot click.
 
 GCP_BROKER_APPROVER picks how:
-  web (default on macOS) — a page on 127.0.0.1 listing pending calls with Approve / Refuse.
+  web (default on macOS and Windows) — a page on 127.0.0.1 listing pending calls with Approve / Refuse.
                            The first pending call opens it in the browser and posts a
                            notification; the page then follows new calls by itself.
   dialog                 — a native dialog via osascript (the text is argv, never script).
@@ -50,7 +50,7 @@ end run
 
 
 def approve(tenant: str, tool: str, details: str) -> tuple[bool, str]:
-    mode = os.environ.get("GCP_BROKER_APPROVER") or ("web" if sys.platform == "darwin" else "deny")
+    mode = os.environ.get("GCP_BROKER_APPROVER") or ("web" if sys.platform in ("darwin", "win32") else "deny")
     if mode == "allow":
         if os.environ.get("GCP_BROKER_I_KNOW") != "1":
             return False, "GCP_BROKER_APPROVER=allow needs GCP_BROKER_I_KNOW=1"
@@ -196,6 +196,10 @@ class _WebApprover:
         return f"http://127.0.0.1:{self.port}/{self.key}/"
 
     def _announce(self, tenant: str, tool: str) -> None:
+        if sys.platform == "win32":
+            if time.time() - self.last_poll > 5:  # no page is watching: open one
+                os.startfile(self.url)  # noqa: S606 (our own loopback URL)
+            return
         if sys.platform != "darwin":
             return
         subprocess.run(["osascript", "-", "gcp-broker approval", f"[{tenant}] {tool} is waiting for you"],

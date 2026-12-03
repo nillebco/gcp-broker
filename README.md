@@ -105,7 +105,7 @@ picks up a newly approved file on the next call.
 
 ## Approvals
 
-`GCP_BROKER_APPROVER=web` (the default on macOS): the first pending call opens an approval page
+`GCP_BROKER_APPROVER=web` (the default on macOS and Windows): the first pending call opens an approval page
 on `127.0.0.1` in your browser and posts a notification; the page lists every waiting call with
 Approve / Refuse and follows new ones by itself. Boxes can reach the host's loopback, so the page
 lives under a random key that exists only on the host (handed to `open`, never logged); without

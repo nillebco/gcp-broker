@@ -88,7 +88,7 @@ button{font:inherit;padding:7px 16px;border-radius:7px;border:1px solid var(--li
 <div id="list"></div><div id="log"></div>
 <script>
 const base = location.pathname.replace(/\\/$/, "");
-const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function refresh() {
   try {
     const r = await fetch(base + "/pending", {cache: "no-store"});

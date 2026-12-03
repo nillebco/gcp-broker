@@ -652,3 +652,9 @@ def test_sheet_append_adds_rows(tmp_path, monkeypatch):
     broker, _ = _sheet_broker(tmp_path, monkeypatch)
     out = broker.tool("sheet_append")("Tracker!A:N", [["", "", "Internal", "Action", "=HYPERLINK()"]])
     assert out["ok"] is True and out["updatedRows"] == 1
+
+
+def test_approval_page_escapes_numbers_too():
+    # the age of a pending call is a number: escaping it as a string broke the whole list
+    from gcp_broker import approvals
+    assert 'const esc = s => String(s ?? "")' in approvals._PAGE

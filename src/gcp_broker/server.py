@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import approvals, gcloud, git, github, terraform
-from .config import GCP_TOOLS, GH_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
+from .config import GCP_TOOLS, GDRIVE_TOOLS, GH_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
 
 AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
 
@@ -44,20 +44,28 @@ gh_pr_merge when the policy allows, each approved by the human on the host.
 GitHub settings (when the policy allows): gh_variables_list, gh_variable_set (Actions variables, never
 secrets), gh_branch_protection.
 """
+GDRIVE_INSTRUCTIONS = """\
+Google Drive, as the human, limited to the files they pick: gdrive_pick(query) opens the Google
+Picker in the human's browser on the host and waits until they select files (tell them first);
+gdrive_list(name, since) lists what was picked, newest first; gdrive_export(file_id) returns a Google
+Doc as Markdown. Nothing else in their Drive is reachable. Keep exported text out of the repo
+unless the human asks to file it.
+"""
 
 
 class Broker:
-    def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path):
-        """`tenant` None: a git-only broker (dev sessions), no Google Cloud tools."""
-        self.tenant, self.policy, self.repo = tenant, policy, repo.resolve()
+    def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path, drive: Optional[Any] = None):
+        """`tenant` None: no Google Cloud tools (dev and office sessions). `drive`: a gdrive.Drive
+        (office sessions), for the Drive files the human picks."""
+        self.tenant, self.policy, self.repo, self.drive = tenant, policy, repo.resolve(), drive
         self._gits: Optional[dict[str, git.Git]] = None
 
     @property
     def name(self) -> str:
-        return self.tenant.name if self.tenant else "git"
+        return self.tenant.name if self.tenant else ("office" if self.drive else "git")
 
     def tools(self) -> list[str]:
-        offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS | GH_TOOLS
+        offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS | GH_TOOLS | (GDRIVE_TOOLS if self.drive else set())
         return sorted(t for t in offered if self.policy.enabled(t))
 
     # ------------------------------------------------------------ plumbing
@@ -358,6 +366,26 @@ class Broker:
 
     # ------------------------------------------------------------ wiring
 
+    # ------------------------------------------------------------ Google Drive (office)
+
+    def gdrive_pick(self, query: Optional[str] = None) -> dict:
+        """Open the Google Picker in the human's browser on the host, pre-searched for `query` (e.g.
+        "Notes by Gemini"), and wait (up to 10 min) until they select files. Tell the human first.
+        Picking is permanent: the files stay readable with gdrive_list / gdrive_export."""
+        self._gate("gdrive_pick", query or "")
+        return self.drive.pick(query)
+
+    def gdrive_list(self, name: Optional[str] = None, since: Optional[str] = None, limit: int = 20) -> dict:
+        """The Drive files the human picked (or gdrive created), newest first. `name`: only names
+        containing it; `since`: modified on or after YYYY-MM-DD."""
+        self._gate("gdrive_list", f"{name or ''} {since or ''}")
+        return self.drive.list(name, since, limit)
+
+    def gdrive_export(self, file_id: str) -> dict:
+        """A picked Google Doc as Markdown (text capped at 200k characters)."""
+        self._gate("gdrive_export", file_id)
+        return self.drive.export(file_id)
+
     def tool(self, name: str):
         """The bound method, wrapped so a refusal or failure is the result, and every call is audited."""
         method = getattr(self, name)
@@ -407,7 +435,8 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
         allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "host.docker.internal:*",
                        "host.microsandbox.internal:*"],
     )
-    instructions = (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS
+    instructions = (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS + \
+        ("\n" + GDRIVE_INSTRUCTIONS if broker.drive else "")
     try:  # mcp 2.x
         from mcp.server.mcpserver import MCPServer
 
@@ -426,7 +455,7 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
     listed = broker.tools()
     for name in listed:
         mcp.tool()(broker.tool(name))
-    who = f"as {broker.tenant.account}" if broker.tenant else "git only"
+    who = f"as {broker.tenant.account}" if broker.tenant else ("git + picked Drive files" if broker.drive else "git only")
     print(f"gcp-broker [{broker.name}] {who} on {url}/mcp, repo {broker.repo}", flush=True)
     print(f"tools: {', '.join(listed)}", flush=True)
     mcp.run(transport="streamable-http", **run_kwargs)

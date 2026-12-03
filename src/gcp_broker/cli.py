@@ -5,6 +5,7 @@
   gcp-broker policy approve --repo .             approve the repo's broker.yaml (origin/main by default)
   gcp-broker serve  --tenant acme --repo . [--port 8775]
   gcp-broker serve  --git-only --repo .            git fetch/pull/push only (dev sessions)
+  gcp-broker serve  --git-only --gdrive-token T    git + the Drive files the human picks (office sessions)
 """
 
 from __future__ import annotations
@@ -91,7 +92,11 @@ def cmd_serve(args) -> int:
         policy = load_policy(None)
     if bool(args.tenant) == args.git_only:
         raise SystemExit("serve needs --tenant NAME (Google Cloud and git tools) or --git-only (git tools)")
-    broker = Broker(None if args.git_only else load_tenant(args.tenant), policy, repo)
+    drive = None
+    if args.gdrive_token:
+        from .gdrive import Drive
+        drive = Drive(Path(args.gdrive_token), args.gdrive_app_id)
+    broker = Broker(None if args.git_only else load_tenant(args.tenant), policy, repo, drive)
     gits = broker.git_repos()  # pin the remotes now, before the agent can touch .git/config
     print(f"git repos: {', '.join(sorted(gits)) or 'none'}")
     for key, why in broker.git_refused.items():
@@ -127,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", default=".")
     p.add_argument("--policy", help="approved policy file (default ~/.config/gcp-broker/approved/<repo>.yaml)")
     p.add_argument("--port", type=int, default=8775)
+    p.add_argument("--gdrive-token", help="gdrive token file: adds gdrive_pick/list/export (the Drive files the human picks)")
+    p.add_argument("--gdrive-app-id", help="Cloud project number of gdrive's OAuth client, for the Picker")
     p.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)

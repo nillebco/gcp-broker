@@ -62,8 +62,11 @@ GIT_TOOLS = {"git_fetch", "git_pull", "git_push", "git_push_tag"}
 # DANGEROUS_TOOLS (merge only into allow-listed base branches, never --admin).
 GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection",
             "gh_pr_list", "gh_pr_view", "gh_pr_create", "gh_pr_comment", "gh_pr_review", "gh_pr_merge"}
-GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS - GIT_TOOLS
-TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS
+# Google Drive files the human picks (office sessions, serve --gdrive-token): gdrive's drive.file
+# permission reaches only the files picked in the Picker on the host, so no approval is needed.
+GDRIVE_TOOLS = {"gdrive_pick", "gdrive_list", "gdrive_export"}
+GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS - GIT_TOOLS - GDRIVE_TOOLS
+TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS | GDRIVE_TOOLS
 
 
 class PolicyError(Exception):

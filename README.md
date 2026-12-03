@@ -74,6 +74,9 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gh_variable_set(name, value, repo?)` | GitHub write | An Actions **variable** (never a secret), names allow-listed |
 | `gh_branch_protection(branch, required_checks, require_pr, approvals, repo?)` | GitHub write | Protects an allow-listed branch: checks, PRs, no force push or deletion |
 | `git_push_tag(tag, remote, repo?)` | git write | Pushes a tag created locally in the box. Off unless enabled; names allow-listed (`v*`); an existing remote tag is never moved; approved per push |
+| `gdrive_pick(query?)` | Drive (office) | `serve --gdrive-token T` only. Opens the Google Picker in the host's browser, pre-searched, and returns what the human selects: their selection is the approval |
+| `gdrive_list(name?, since?, limit?)` | Drive (office) | The files picked (or created by gdrive), newest first. gdrive's `drive.file` scope sees nothing else |
+| `gdrive_export(file_id)` | Drive (office) | A picked Google Doc as Markdown, capped at 200k characters |
 | `gh_pr_list(state)`, `gh_pr_view(number, diff?)` | GitHub | PRs of the session repo: checks, reviews, comments, files, patch |
 | `gh_pr_create(head, title, body, base?, draft?)` | GitHub | Opens a PR from a pushed branch (on by default, like `git_push`) |
 | `gh_pr_comment(number, body)` | GitHub | Comments on a PR (on by default) |

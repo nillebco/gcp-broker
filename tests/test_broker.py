@@ -538,3 +538,60 @@ def test_git_push_tag_off_without_policy(tmp_path):
     _, work = _repos(tmp_path)
     out = _Broker(None, _load_policy(None), work).tool("git_push_tag")("v1")
     assert out["ok"] is False and "not enabled" in out["error"]
+
+
+# ---------------------------------------------------------------- Google Drive (office)
+
+FAKE_GDRIVE = r'''#!/bin/sh
+# records its argv, then answers like gdrive
+printf '%s\n' "$@" > "$GDRIVE_ARGS"
+case "$1" in
+  pick)   echo "Opening the Google Picker"; echo "Granted: 1AbCdEfGhIjK  Acme sync - 2026/12/03 - Notes by Gemini" ;;
+  list)   echo '{"id": "1AbCdEfGhIjK", "name": "Acme sync - Notes by Gemini", "modifiedTime": "2026-12-03T10:00:00Z"}' ;;
+  export) for a; do last="$a"; done; printf '# Summary\nShip it.\n' > "$last" ;;
+esac
+'''
+
+
+def _drive(tmp_path, monkeypatch):
+    from gcp_broker.gdrive import Drive
+
+    exe = tmp_path / "gdrive"
+    exe.write_text(FAKE_GDRIVE)
+    exe.chmod(0o755)
+    token = tmp_path / "token.json"
+    token.write_text("{}")
+    monkeypatch.setenv("GDRIVE_ARGS", str(tmp_path / "argv"))
+    return Drive(token, "618941667456", str(exe)), tmp_path / "argv"
+
+
+def test_office_broker_offers_drive_tools(tmp_path, monkeypatch):
+    _, work = _repos(tmp_path)
+    drive, _ = _drive(tmp_path, monkeypatch)
+    broker = Broker(None, load_policy(None), work, drive)
+    assert broker.name == "office"
+    assert {"gdrive_pick", "gdrive_list", "gdrive_export"} <= set(broker.tools())
+    assert "gdrive_pick" not in Broker(None, load_policy(None), work).tools()
+
+
+def test_gdrive_pick_list_export(tmp_path, monkeypatch):
+    _, work = _repos(tmp_path)
+    drive, argv = _drive(tmp_path, monkeypatch)
+    broker = Broker(None, load_policy(None), work, drive)
+    picked = broker.tool("gdrive_pick")("Notes by Gemini")
+    assert picked["picked"][0]["id"] == "1AbCdEfGhIjK"
+    assert "--query=Notes by Gemini" in argv.read_text().splitlines()
+    assert "--app-id=618941667456" in argv.read_text().splitlines()
+    listed = broker.tool("gdrive_list")("--evil", "2026-12-03")
+    assert listed["files"][0]["name"].endswith("Notes by Gemini")
+    args = argv.read_text().splitlines()
+    assert args[args.index("--") + 1] == "--evil"  # a name is never read as an option
+    assert broker.tool("gdrive_export")("1AbCdEfGhIjK")["markdown"] == "# Summary\nShip it.\n"
+
+
+def test_gdrive_refuses_bad_input(tmp_path, monkeypatch):
+    _, work = _repos(tmp_path)
+    drive, _ = _drive(tmp_path, monkeypatch)
+    broker = Broker(None, load_policy(None), work, drive)
+    assert broker.tool("gdrive_export")("../../etc/passwd")["ok"] is False
+    assert broker.tool("gdrive_list")(None, "yesterday")["ok"] is False

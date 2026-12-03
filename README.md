@@ -69,6 +69,10 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gcp_workflow_run(name, data)` | write | Runs an allow-listed Workflow |
 | `gcp_secret_create(name)` | write | Creates an **empty** secret; a human adds the value |
 | `gcp_secret_grant_accessor(name, member)` | write | `secretAccessor` for an allow-listed SA on an allow-listed secret |
+| `gcp_github_deployer(github_repo, account_id, roles, act_as?)` | write | Keyless CI/CD identity for one GitHub repo: Workload Identity Federation pool + OIDC provider admitting only that repo, a service account with allow-listed `roles` and `act_as`, and the impersonation binding. Idempotent; never rewrites an existing provider |
+| `gh_variables_list(repo?)` | GitHub | The repo's Actions variables (host `gh`) |
+| `gh_variable_set(name, value, repo?)` | GitHub write | An Actions **variable** (never a secret), names allow-listed |
+| `gh_branch_protection(branch, required_checks, require_pr, approvals, repo?)` | GitHub write | Protects an allow-listed branch: checks, PRs, no force push or deletion |
 | `git_fetch(branch?, remote, repo?)` | git | `git fetch` into `refs/remotes/<remote>/…`. `repo`: a repo nested in the session folder (a folder of repos), found at startup |
 | `git_pull()` | git | `git pull --ff-only` of the current branch |
 | `git_push(branch, remote, force_with_lease?)` | git | Publishes one branch. Never `main`, `master`, `develop`, `prod(uction)`, `release/*`, `gh-pages` (add more with `protected:`; restrict to `branch_prefixes:`). Force only with an explicit lease |
@@ -80,7 +84,7 @@ another host than origin's), and refuses remotes changed since the broker starte
 unless the policy says `enabled: false`, and need no approval.
 
 **Host-only, never exposed:** `gcloud auth *`, service-account key creation, project IAM
-bindings, `secrets versions access`, `services enable`, anything not in the lists above.
+bindings (except the allow-listed roles of `gcp_github_deployer`), `secrets versions access`, `services enable`, anything not in the lists above.
 
 ## Policy
 

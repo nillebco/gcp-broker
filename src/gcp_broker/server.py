@@ -11,13 +11,14 @@ import functools
 import inspect
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import approvals, gcloud, git, terraform
-from .config import GCP_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
+from . import approvals, gcloud, git, github, terraform
+from .config import GCP_TOOLS, GH_TOOLS, GIT_TOOLS, Policy, PolicyError, Tenant
 
 AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
 
@@ -28,6 +29,8 @@ Reads: gcp_query (allow-listed gcloud list/describe), gcp_logs_read, gcp_rest_ge
 Terraform: commit first, then tf_plan (directory, ref) -> plan_id; tf_show / tf_output; tf_apply(plan_id)
 asks the human. Builds and deploys (gcp_build_submit, gcp_run_deploy, gcp_run_job, …) are limited
 to the targets in the repo's approved broker policy and each asks the human on the host.
+CI/CD setup: gcp_github_deployer creates a keyless deploy identity (Workload Identity Federation)
+for one GitHub repo, limited to the roles and accounts the policy lists.
 A refusal comes back as {"ok": false, "error": ...}: report it, do not look for a way around it.
 """
 GIT_INSTRUCTIONS = """\
@@ -35,6 +38,8 @@ git for this repo, run on the host with the host's credentials. The box has none
 git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
 rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*: push a
 feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
+GitHub settings of these repos (when the policy allows): gh_variables_list, gh_variable_set
+(Actions variables, never secrets), gh_branch_protection. Each write asks the human on the host.
 """
 
 
@@ -49,7 +54,7 @@ class Broker:
         return self.tenant.name if self.tenant else "git"
 
     def tools(self) -> list[str]:
-        offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS
+        offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS | GH_TOOLS
         return sorted(t for t in offered if self.policy.enabled(t))
 
     # ------------------------------------------------------------ plumbing
@@ -180,6 +185,61 @@ class Broker:
         self.policy.check("gcp_secret_grant_accessor", member, "members")
         self._gate("gcp_secret_grant_accessor", f"{name}\n-> {member}")
         return gcloud.secret_grant_accessor(self.tenant, name, member, project)
+
+    def gcp_github_deployer(self, github_repo: str, account_id: str, roles: list[str],
+                            act_as: Optional[list[str]] = None, pool: str = "github", provider: Optional[str] = None,
+                            project: Optional[str] = None) -> dict:
+        """Keyless deploy identity for one GitHub repo's Actions (Workload Identity Federation): pool + OIDC
+        provider admitting only `github_repo` (owner/repo), service account `account_id` with `roles` on the
+        project and serviceAccountUser on each `act_as` (e.g. a function's runtime account). Idempotent.
+        Returns workload_identity_provider and service_account: set them as the repo's Actions variables."""
+        name = "gcp_github_deployer"
+        self.policy.check(name, github_repo)
+        self.policy.check(name, account_id, "service_accounts")
+        for role in roles:
+            self.policy.check(name, role, "roles")
+        for sa in act_as or []:
+            self.policy.check(name, sa, "act_as")
+        provider = provider or re.sub(r"[^a-z0-9-]+", "-", github_repo.split("/")[-1].lower()).strip("-")[:32]
+        if len(provider) < 4:
+            provider = f"gh-{provider}"[:32]
+        self.policy.check(name, pool, "pools") if self.policy.rule(name).get("pools") else None
+        self._gate(name, f"GitHub repo {github_repo}\nservice account {account_id}\nroles {', '.join(roles)}\n"
+                         f"act as {', '.join(act_as or []) or '-'}\npool {pool} / provider {provider}")
+        return gcloud.github_deployer(self.tenant, github_repo, account_id, roles, act_as or [], pool, provider, project)
+
+    # ------------------------------------------------------------ GitHub settings
+
+    def _github_repo(self, repo: Optional[str]) -> str:
+        origin = self._repo_git(repo).pinned.get("origin")
+        if not origin:
+            raise PolicyError(f"{repo or '.'} has no origin remote")
+        return github.slug(origin)
+
+    def gh_variables_list(self, repo: Optional[str] = None) -> dict:
+        """The GitHub Actions variables of the session repo (or `repo`, a nested repo's relative path)."""
+        self._gate("gh_variables_list", repo or ".")
+        return github.variables(self._github_repo(repo))
+
+    def gh_variable_set(self, name: str, value: str, repo: Optional[str] = None) -> dict:
+        """Create or update a GitHub Actions VARIABLE (not a secret: values are visible) on the session repo
+        (or `repo`). Names must be in the policy's allow_list; the human approves each call."""
+        self.policy.check("gh_variable_set", name)
+        slug = self._github_repo(repo)
+        self._gate("gh_variable_set", f"{slug}\n{name} = {value[:300]}")
+        return github.variable_set(slug, name, value)
+
+    def gh_branch_protection(self, branch: str, required_checks: Optional[list[str]] = None, require_pr: bool = True,
+                             approvals: int = 0, repo: Optional[str] = None) -> dict:
+        """Protect `branch` (allow-listed) of the session repo (or `repo`): required status checks (e.g. ["test"]),
+        PRs with `approvals` reviews, no force push, no deletion. Admins can still bypass. The human approves."""
+        self.policy.check("gh_branch_protection", branch)
+        if not 0 <= approvals <= 6:
+            raise PolicyError("approvals must be 0..6")
+        slug = self._github_repo(repo)
+        self._gate("gh_branch_protection", f"{slug} branch {branch}\nchecks {required_checks or []}\n"
+                                           f"require PR {require_pr} ({approvals} approvals)")
+        return github.branch_protection(slug, branch, required_checks or [], require_pr, approvals)
 
     # ------------------------------------------------------------ git tools
 

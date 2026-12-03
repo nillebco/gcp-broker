@@ -241,3 +241,84 @@ def secret_grant_accessor(tenant: Tenant, name: str, member: str, project: str |
         raise PolicyError("member must be serviceAccount:<name>@<project>.iam.gserviceaccount.com")
     return gcloud(tenant, ["secrets", "add-iam-policy-binding", name, f"--member={member}",
                            "--role=roles/secretmanager.secretAccessor"], project)
+
+
+# ---------------------------------------------------------------- GitHub deploy identity
+
+WIF_ISSUER = "https://token.actions.githubusercontent.com"
+GITHUB_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+ACCOUNT_ID = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+WIF_ID = re.compile(r"[a-z][a-z0-9-]{2,30}[a-z0-9]")
+
+
+def github_deployer(tenant: Tenant, github_repo: str, account_id: str, roles: list[str], act_as: list[str],
+                    pool: str, provider: str, project: str | None) -> dict[str, Any]:
+    """A deploy identity for ONE GitHub repo's Actions, without keys (Workload Identity Federation):
+    pool + OIDC provider whose attribute condition admits only that repo, a service account with
+    `roles` on the project and serviceAccountUser on each `act_as` account, and the binding that
+    lets the repo's workflows impersonate it. Idempotent; an existing provider with another
+    condition is refused, never rewritten. The caller has checked every value against the policy."""
+    project = tenant.project(project)
+    if not GITHUB_REPO.fullmatch(github_repo):
+        raise PolicyError(f"{github_repo!r} is not owner/repo")
+    if not ACCOUNT_ID.fullmatch(account_id):
+        raise PolicyError(f"{account_id!r} is not a service account id (6-30 chars, a-z 0-9 -)")
+    for wif_id in (pool, provider):
+        if not WIF_ID.fullmatch(wif_id) or wif_id.startswith("gcp-"):
+            raise PolicyError(f"{wif_id!r} is not a pool/provider id (4-32 chars, a-z 0-9 -)")
+    for role in roles:
+        if not re.fullmatch(r"roles/[A-Za-z0-9_.]+", role):
+            raise PolicyError(f"{role!r} is not a predefined role")
+    for sa in act_as:
+        if not re.fullmatch(r"[a-z0-9-]+@[a-z0-9.-]+\.gserviceaccount\.com", sa):
+            raise PolicyError(f"{sa!r} is not a service account email")
+    steps: list[dict[str, Any]] = []
+
+    def step(name: str, result: dict[str, Any]) -> dict[str, Any]:
+        steps.append({"step": name, "ok": result["ok"], **({"stderr": result["stderr"][-600:]} if not result["ok"] and result.get("stderr") else {})})
+        if not result["ok"]:
+            raise RuntimeError(f"{name} failed: {result.get('stderr', '')[-600:]}")
+        return result
+
+    number = step("project number", gcloud(tenant, ["projects", "describe", project], project))["result"]["projectNumber"]
+    condition = f"assertion.repository=='{github_repo}'"
+    where = ["--location=global"]
+    if not gcloud(tenant, ["iam", "workload-identity-pools", "describe", pool, *where], project)["ok"]:
+        step(f"create pool {pool}", gcloud(tenant, ["iam", "workload-identity-pools", "create", pool, *where,
+                                                    "--display-name=GitHub Actions"], project))
+    found = gcloud(tenant, ["iam", "workload-identity-pools", "providers", "describe", provider, *where,
+                            f"--workload-identity-pool={pool}"], project)
+    if found["ok"]:
+        existing = (found.get("result") or {}).get("attributeCondition", "")
+        if existing != condition:
+            raise PolicyError(f"provider {pool}/{provider} exists with condition {existing!r}, not {condition!r}: "
+                              "pick another provider id; the broker never rewrites one")
+        steps.append({"step": f"provider {provider} exists (same condition)", "ok": True})
+    else:
+        step(f"create provider {provider}", gcloud(tenant, [
+            "iam", "workload-identity-pools", "providers", "create-oidc", provider, *where,
+            f"--workload-identity-pool={pool}", f"--issuer-uri={WIF_ISSUER}",
+            "--attribute-mapping=google.subject=assertion.sub,attribute.repository=assertion.repository,"
+            "attribute.repository_owner=assertion.repository_owner,attribute.ref=assertion.ref",
+            f"--attribute-condition={condition}", f"--display-name={github_repo[-32:]}"], project))
+    email = f"{account_id}@{project}.iam.gserviceaccount.com"
+    if not gcloud(tenant, ["iam", "service-accounts", "describe", email], project)["ok"]:
+        step(f"create {email}", gcloud(tenant, ["iam", "service-accounts", "create", account_id,
+                                                f"--display-name=GitHub deploy: {github_repo}"[:100]], project))
+    member = f"serviceAccount:{email}"
+    for role in roles:
+        step(f"grant {role} on {project}", gcloud(tenant, ["projects", "add-iam-policy-binding", project,
+                                                           f"--member={member}", f"--role={role}", "--condition=None"],
+                                                  project))
+    for sa in act_as:
+        step(f"grant serviceAccountUser on {sa}", gcloud(tenant, ["iam", "service-accounts", "add-iam-policy-binding", sa,
+                                                                  f"--member={member}", "--role=roles/iam.serviceAccountUser"],
+                                                         project))
+    principal = (f"principalSet://iam.googleapis.com/projects/{number}/locations/global/workloadIdentityPools/"
+                 f"{pool}/attribute.repository/{github_repo}")
+    step("let the repo's workflows impersonate it", gcloud(tenant, [
+        "iam", "service-accounts", "add-iam-policy-binding", email, f"--member={principal}",
+        "--role=roles/iam.workloadIdentityUser"], project))
+    return {"ok": True, "project": project, "service_account": email,
+            "workload_identity_provider": f"projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{provider}",
+            "steps": steps}

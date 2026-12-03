@@ -264,7 +264,8 @@ def _repos(tmp_path):
 
 def test_git_only_broker_offers_only_git_tools(tmp_path):
     _, work = _repos(tmp_path)
-    assert _Broker(None, _load_policy(None), work).tools() == ["git_fetch", "git_pull", "git_push"]
+    # writes are fail-closed: without a policy only the read of the repo's GitHub variables shows
+    assert _Broker(None, _load_policy(None), work).tools() == ["gh_variables_list", "git_fetch", "git_pull", "git_push"]
 
 
 def test_git_push_publishes_a_feature_branch_and_refuses_main(tmp_path):
@@ -357,3 +358,65 @@ def test_git_tools_in_a_folder_of_repos(tmp_path):
     _g(folder / "late", "init", "-q")
     out = broker.tool("git_fetch")(repo="late")
     assert out["ok"] is False
+
+
+# ---------------------------------------------------------------- GitHub settings and deploy identity
+
+from gcp_broker import github as ghmod
+
+
+def _github_repo(tmp_path):
+    _, work = _repos(tmp_path)
+    _g(work, "remote", "set-url", "origin", "https://github.com/acme/svc.git")
+    return work
+
+
+def test_github_slug():
+    assert ghmod.slug("https://github.com/acme/svc.git") == "acme/svc"
+    assert ghmod.slug("git@github.com:acme/svc.git") == "acme/svc"
+    with pytest.raises(Exception):
+        ghmod.slug("https://gitlab.com/acme/svc.git")
+
+
+def test_gh_writes_are_off_without_a_policy(tmp_path):
+    broker = _Broker(None, _load_policy(None), _github_repo(tmp_path))
+    out = broker.tool("gh_variable_set")("GCP_PROJECT_ID", "p")
+    assert out["ok"] is False and "not enabled" in out["error"]
+
+
+def test_gh_variable_set_checks_names_and_asks(tmp_path, monkeypatch):
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  gh_variable_set:\n    enabled: true\n    allow_list: [GCP_*]\n")
+    broker = _Broker(None, _load_policy(policy), _github_repo(tmp_path))
+    calls = []
+    monkeypatch.setattr(ghmod, "variable_set", lambda repo, n, v: calls.append((repo, n, v)) or {"ok": True})
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "deny")
+    out = broker.tool("gh_variable_set")("GCP_PROJECT_ID", "p")
+    assert out["ok"] is False and "approvals are off" in out["error"] and not calls
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    assert broker.tool("gh_variable_set")("GCP_PROJECT_ID", "p")["ok"]
+    assert calls == [("acme/svc", "GCP_PROJECT_ID", "p")]
+    out = broker.tool("gh_variable_set")("OTHER", "x")
+    assert out["ok"] is False and "allow_list" in out["error"]
+
+
+def test_github_deployer_only_with_listed_roles(tmp_path, monkeypatch):
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  gcp_github_deployer:\n    enabled: true\n    allow_list: [acme/svc]\n"
+                      "    service_accounts: [svc-deployer]\n    roles: [roles/cloudfunctions.developer]\n"
+                      "    act_as: [p@appspot.gserviceaccount.com]\n")
+    tenant = Tenant("t", "a@b.c", tmp_path, ["p"], "p")
+    broker = _Broker(tenant, _load_policy(policy), _github_repo(tmp_path))
+    calls = []
+    monkeypatch.setattr(gcloud, "github_deployer", lambda *a: calls.append(a) or {"ok": True})
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    out = broker.tool("gcp_github_deployer")("acme/svc", "svc-deployer", ["roles/owner"])
+    assert out["ok"] is False and "roles" in out["error"] and not calls
+    out = broker.tool("gcp_github_deployer")("acme/other", "svc-deployer", ["roles/cloudfunctions.developer"])
+    assert out["ok"] is False and not calls
+    out = broker.tool("gcp_github_deployer")("acme/svc", "svc-deployer", ["roles/cloudfunctions.developer"],
+                                              ["p@appspot.gserviceaccount.com"])
+    assert out["ok"] and calls[0][1:5] == ("acme/svc", "svc-deployer", ["roles/cloudfunctions.developer"],
+                                           ["p@appspot.gserviceaccount.com"])

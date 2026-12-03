@@ -44,13 +44,19 @@ DANGEROUS_TOOLS = {
     "gcp_workflow_run",
     "gcp_secret_create",
     "gcp_secret_grant_accessor",
+    "gcp_github_deployer",
     "tf_apply",
+    "gh_variable_set",
+    "gh_branch_protection",
 }
 # git on the session's repo, with the host's credentials. On unless `enabled: false`; git_push
 # never touches a protected branch (main, master, release/*…) and forces only with a lease.
 GIT_TOOLS = {"git_fetch", "git_pull", "git_push"}
-GCP_TOOLS = SAFE_TOOLS | DANGEROUS_TOOLS
-TOOLS = GCP_TOOLS | GIT_TOOLS
+# The GitHub settings of the session's repos, with the host's `gh`. Offered in every session
+# (dev too: they are repo settings, not cloud access); the writes are DANGEROUS_TOOLS above.
+GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection"}
+GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS
+TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS
 
 
 class PolicyError(Exception):

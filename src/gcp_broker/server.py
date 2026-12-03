@@ -59,10 +59,14 @@ spreadsheet is the default. If a read is refused as not found, ask the human to 
 
 
 class Broker:
-    def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path, drive: Optional[Any] = None):
+    def __init__(self, tenant: Optional[Tenant], policy: Policy, repo: Path, drive: Optional[Any] = None,
+                 push_branches: Optional[list[str]] = None):
         """`tenant` None: no Google Cloud tools (dev and office sessions). `drive`: a gdrive.Drive
         (office sessions), for the Drive files the human picks."""
         self.tenant, self.policy, self.repo, self.drive = tenant, policy, repo.resolve(), drive
+        # Protected branches the host lets this session push (office sessions publish a knowledge
+        # repo straight to main): fast-forward only, never forced.
+        self.push_branches = list(push_branches or [])
         self._gits: Optional[dict[str, git.Git]] = None
 
     @property
@@ -359,6 +363,10 @@ class Broker:
         rule = self.policy.rule("git_push")
         prefixes = [str(p) for p in rule.get("branch_prefixes") or []]
         protected = git.PROTECTED + [str(p) for p in rule.get("protected") or []]
+        if branch in self.push_branches:  # allowed by the host for this session: fast-forward only
+            if force_with_lease is not None:
+                raise PolicyError(f"{branch!r} is pushed fast-forward only: git_fetch, rebase locally, push again")
+            return self._repo_git(repo).push(branch, remote, None, [], [p for p in protected if p != branch])
         return self._repo_git(repo).push(branch, remote, force_with_lease, prefixes, protected)
 
     def git_push_tag(self, tag: str, remote: str = "origin", repo: Optional[str] = None) -> dict:
@@ -500,6 +508,8 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
                        "host.microsandbox.internal:*"],
     )
     instructions = (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS + \
+        (f"\nThis session may also git_push {', '.join(broker.push_branches)} directly (fast-forward only: "
+         "git_pull or git_fetch + rebase first if it was rejected).\n" if broker.push_branches else "") + \
         ("\n" + GDRIVE_INSTRUCTIONS if broker.drive else "")
     try:  # mcp 2.x
         from mcp.server.mcpserver import MCPServer

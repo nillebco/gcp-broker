@@ -658,3 +658,15 @@ def test_approval_page_escapes_numbers_too():
     # the age of a pending call is a number: escaping it as a string broke the whole list
     from gcp_broker import approvals
     assert 'const esc = s => String(s ?? "")' in approvals._PAGE
+
+
+def test_allow_push_publishes_main_fast_forward_only(tmp_path):
+    remote, work = _repos(tmp_path)
+    refused = Broker(None, load_policy(None), work).tool("git_push")("main")
+    assert refused["ok"] is False and "protected" in refused["error"]
+    broker = Broker(None, load_policy(None), work, push_branches=["main"])
+    subprocess.run(["git", "-C", str(work), "commit", "-q", "--allow-empty", "-m", "note"], check=True)
+    assert broker.tool("git_push")("main")["ok"] is True
+    head = "0" * 40
+    forced = broker.tool("git_push")("main", "origin", f"refs/heads/main:{head}")
+    assert forced["ok"] is False and "fast-forward only" in forced["error"]

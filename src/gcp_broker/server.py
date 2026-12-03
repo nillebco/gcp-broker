@@ -38,6 +38,7 @@ git for this repo, run on the host with the host's credentials. The box has none
 git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
 rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*: push a
 feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
+Tags: create them locally (git tag -a), publish with git_push_tag (allow-listed names, approved).
 Pull requests: gh_pr_list, gh_pr_view, gh_pr_create (after git_push), gh_pr_comment; gh_pr_review and
 gh_pr_merge when the policy allows, each approved by the human on the host.
 GitHub settings (when the policy allows): gh_variables_list, gh_variable_set (Actions variables, never
@@ -344,6 +345,16 @@ class Broker:
         prefixes = [str(p) for p in rule.get("branch_prefixes") or []]
         protected = git.PROTECTED + [str(p) for p in rule.get("protected") or []]
         return self._repo_git(repo).push(branch, remote, force_with_lease, prefixes, protected)
+
+    def git_push_tag(self, tag: str, remote: str = "origin", repo: Optional[str] = None) -> dict:
+        """Push a tag you created locally (`git tag -a v1.2.0 -m "..."`) to `remote`. The name must match the
+        policy's allow_list (e.g. "v*"); an existing remote tag is never moved. Tags may trigger releases:
+        the human approves each push. `repo`: as for git_fetch."""
+        self.policy.check("git_push_tag", tag)
+        target = self._repo_git(repo)
+        commit = git.run(target.repo, "rev-list", "-n", "1", f"refs/tags/{tag}")["output"].strip()[:12]
+        self._gate("git_push_tag", f"{repo or '.'}: tag {tag} -> {remote}\ncommit {commit or '?'}")
+        return target.push_tag(tag, remote)
 
     # ------------------------------------------------------------ wiring
 

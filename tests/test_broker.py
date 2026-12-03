@@ -510,3 +510,31 @@ def test_gh_pr_review_is_off_without_policy(tmp_path):
     broker = _Broker(None, _load_policy(None), _github_repo(tmp_path))
     out = broker.tool("gh_pr_review")(3, "approve")
     assert out["ok"] is False and "not enabled" in out["error"]
+
+
+def test_git_push_tag_allow_listed_approved_and_never_moved(tmp_path, monkeypatch):
+    remote, work = _repos(tmp_path)
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  git_push_tag:\n    enabled: true\n    allow_list: [v*]\n")
+    broker = _Broker(None, _load_policy(policy), work)
+    _g(work, "-c", "user.email=a@b", "-c", "user.name=a", "tag", "-a", "v1.0.0", "-m", "one")
+    _g(work, "tag", "nightly")
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "deny")
+    out = broker.tool("git_push_tag")("v1.0.0")
+    assert out["ok"] is False and "approvals are off" in out["error"]
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    out = broker.tool("git_push_tag")("nightly")
+    assert out["ok"] is False and "allow_list" in out["error"]
+    out = broker.tool("git_push_tag")("v2.0.0")
+    assert out["ok"] is False and "no local tag" in out["error"]
+    assert broker.tool("git_push_tag")("v1.0.0")["ok"]
+    assert _sp.run(["git", "-C", str(remote), "rev-parse", "v1.0.0"], capture_output=True).returncode == 0
+    out = broker.tool("git_push_tag")("v1.0.0")
+    assert out["ok"] is False and "never moved" in out["error"]
+
+
+def test_git_push_tag_off_without_policy(tmp_path):
+    _, work = _repos(tmp_path)
+    out = _Broker(None, _load_policy(None), work).tool("git_push_tag")("v1")
+    assert out["ok"] is False and "not enabled" in out["error"]

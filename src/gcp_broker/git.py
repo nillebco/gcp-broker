@@ -187,3 +187,21 @@ class Git:
             args.append(f"--force-with-lease={force_with_lease}")
         result = run(self.repo, *args, remote, f"{local}:{local}")
         return {"branch": branch, "remote": remote, **result}
+
+    def push_tag(self, tag: str, remote: str) -> dict:
+        """Push one local tag; never moves or overwrites a tag the remote already has."""
+        self._remote(remote)
+        if tag.startswith("-") or not run(self.repo, "check-ref-format", f"refs/tags/{tag}")["ok"]:
+            raise PolicyError(f"{tag!r} is not a valid tag name")
+        ref = f"refs/tags/{tag}"
+        local = run(self.repo, "rev-parse", "--verify", "--quiet", ref)
+        if not local["ok"]:
+            raise PolicyError(f"no local tag {tag!r}: create it first (git tag -a {tag} -m ...)")
+        listed = run(self.repo, "ls-remote", "--tags", remote, ref)
+        if not listed["ok"]:
+            return {"tag": tag, "remote": remote, **listed}
+        if listed["output"].strip():
+            raise PolicyError(f"{remote} already has tag {tag!r}: tags are never moved; pick a new one")
+        commit = run(self.repo, "rev-list", "-n", "1", ref)["output"].strip()
+        result = run(self.repo, "push", "--porcelain", remote, f"{ref}:{ref}")
+        return {"tag": tag, "remote": remote, "commit": commit, **result}

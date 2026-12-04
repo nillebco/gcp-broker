@@ -36,11 +36,13 @@ A refusal comes back as {"ok": false, "error": ...}: report it, do not look for 
 GIT_INSTRUCTIONS = """\
 git for this repo, run on the host with the host's credentials. The box has none: use git_fetch,
 git_pull and git_push instead of `git fetch`, `git pull` and `git push`; commit, branch, merge and
-rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*: push a
-feature branch and ask the human to open the PR. A rewritten branch needs force_with_lease.
+rebase locally as usual. In a folder of repos, pass repo= the nested repo's relative path. git_push publishes one branch, never main/master/release/*.
+To ship a change: push a feature branch with git_push, then open the PR yourself with gh_pr_create
+(head = that branch). Merges stay with the human: gh_pr_merge, when the policy allows it, waits for
+their approval on the host's approval page. A rewritten branch needs force_with_lease.
 Tags: create them locally (git tag -a), publish with git_push_tag (allow-listed names, approved).
-Pull requests: gh_pr_list, gh_pr_view, gh_pr_create (after git_push), gh_pr_comment; gh_pr_review and
-gh_pr_merge when the policy allows, each approved by the human on the host.
+Pull requests: gh_pr_list, gh_pr_view (checks, reviews, comments), gh_pr_comment; when a check failed,
+gh_run_view(number) returns the failed jobs' logs (their last lines). gh_pr_review is also approved per call.
 GitHub settings (when the policy allows): gh_variables_list, gh_variable_set (Actions variables, never
 secrets), gh_branch_protection.
 """
@@ -284,6 +286,12 @@ class Broker:
             base = ((info.get("result") or {}).get("defaultBranchRef") or {}).get("name") or "main"
         return github.pr_create(slug, head, base, title, body, draft)
 
+    def gh_run_view(self, number: int, max_chars: int = 20000, repo: Optional[str] = None) -> dict:
+        """Why a PR's CI failed: its failed checks and, for GitHub Actions jobs, the log of their failed steps
+        (the last `max_chars` characters overall, 1000..100000; at most 5 jobs; within 2 minutes). Read-only."""
+        self._gate("gh_run_view", f"{repo or '.'} #{number}")
+        return github.run_view(self._github_repo(repo), number, max_chars)
+
     def gh_pr_comment(self, number: int, body: str, repo: Optional[str] = None) -> dict:
         """Comment on a PR (as the human's GitHub account)."""
         self._gate("gh_pr_comment", f"{repo or '.'} #{number}")
@@ -491,6 +499,14 @@ class _Verifier:
         return AccessToken(token=token, client_id="gcp-broker-client", scopes=["gcp-broker"])
 
 
+def session_instructions(broker: Broker) -> str:
+    """What the MCP server tells the agent: Google Cloud (tenant sessions), git and GitHub, Drive (office)."""
+    return (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS + \
+        (f"\nThis session may also git_push {', '.join(broker.push_branches)} directly (fast-forward only: "
+         "git_pull or git_fetch + rebase first if it was rejected).\n" if broker.push_branches else "") + \
+        ("\n" + GDRIVE_INSTRUCTIONS if broker.drive else "")
+
+
 def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
     from mcp.server.auth.settings import AuthSettings
     from mcp.server.transport_security import TransportSecuritySettings
@@ -507,10 +523,7 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8775) -> None:
         allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "host.docker.internal:*",
                        "host.microsandbox.internal:*"],
     )
-    instructions = (INSTRUCTIONS + "\n" if broker.tenant else "") + GIT_INSTRUCTIONS + \
-        (f"\nThis session may also git_push {', '.join(broker.push_branches)} directly (fast-forward only: "
-         "git_pull or git_fetch + rebase first if it was rejected).\n" if broker.push_branches else "") + \
-        ("\n" + GDRIVE_INSTRUCTIONS if broker.drive else "")
+    instructions = session_instructions(broker)
     try:  # mcp 2.x
         from mcp.server.mcpserver import MCPServer
 

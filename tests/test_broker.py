@@ -267,7 +267,7 @@ def test_git_only_broker_offers_only_git_tools(tmp_path):
     _, work = _repos(tmp_path)
     # writes are fail-closed: without a policy only the read of the repo's GitHub variables shows
     assert _Broker(None, _load_policy(None), work).tools() == [
-        "gh_pr_comment", "gh_pr_create", "gh_pr_list", "gh_pr_view", "gh_variables_list",
+        "gh_pr_comment", "gh_pr_create", "gh_pr_list", "gh_pr_view", "gh_run_view", "gh_variables_list",
         "git_fetch", "git_pull", "git_push"]
 
 
@@ -670,3 +670,105 @@ def test_allow_push_publishes_main_fast_forward_only(tmp_path):
     head = "0" * 40
     forced = broker.tool("git_push")("main", "origin", f"refs/heads/main:{head}")
     assert forced["ok"] is False and "fast-forward only" in forced["error"]
+
+
+
+# ---------------------------------------------------------------- gh_run_view and the git-only instructions
+
+import os
+import sys as _sys
+
+from gcp_broker.server import session_instructions
+
+
+def _fake_gh(tmp_path, monkeypatch, rollup, log="", sleep=0):
+    """A `gh` on PATH that answers `pr view` with `rollup` and `run view` with `log`, recording argv.
+    No network, no login: the host's real gh is never run."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (tmp_path / "rollup.json").write_text(json.dumps({"headRefName": "feat/x", "statusCheckRollup": rollup}))
+    (tmp_path / "job.log").write_text(log)
+    script = bin_dir / "gh"
+    script.write_text(f"""#!{_sys.executable}
+import json, sys, time
+with open({str(tmp_path / "argv.jsonl")!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["pr", "view"]:
+    print(open({str(tmp_path / "rollup.json")!r}).read())
+elif sys.argv[1:3] == ["run", "view"]:
+    time.sleep({sleep})
+    sys.stdout.write(open({str(tmp_path / "job.log")!r}).read())
+else:
+    sys.exit("unexpected gh call")
+""")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    return lambda: [json.loads(line) for line in (tmp_path / "argv.jsonl").read_text().splitlines()]
+
+
+def _check(name, conclusion, run=None, job=None, **extra):
+    url = f"https://github.com/acme/svc/actions/runs/{run}/job/{job}" if run else extra.pop("url", "")
+    return {"__typename": "CheckRun", "name": name, "workflowName": "ci", "status": "COMPLETED",
+            "conclusion": conclusion, "detailsUrl": url, **extra}
+
+
+def test_gh_run_view_returns_the_tail_of_the_failed_jobs_logs(tmp_path, monkeypatch):
+    lines = [f"test\tRun pytest\t2026-12-04T10:00:{i % 60:02d}.1234567Z line {i}" for i in range(5000)]
+    rollup = [_check("lint", "SUCCESS", 1, 10), _check("test", "FAILURE", 2, 20), _check("build", None, 3, 30),
+              {"__typename": "StatusContext", "context": "ext/ci", "state": "ERROR", "targetUrl": "https://ci.example/9"}]
+    argv = _fake_gh(tmp_path, monkeypatch, rollup, "\n".join(lines) + "\n")
+    broker = _Broker(None, _load_policy(None), _github_repo(tmp_path))
+    out = broker.tool("gh_run_view")(7, max_chars=2000)     # no approval needed: the approver denies
+    assert out["ok"] and out["head"] == "feat/x"
+    assert [f["name"] for f in out["failed"]] == ["test", "ext/ci"]
+    test, ext = out["failed"]
+    assert test["run_id"] == 2 and test["job_id"] == 20 and test["truncated"]
+    assert len(test["log"]) <= 2000 and test["log"].endswith("test\tRun pytest\tline 4999\n")
+    assert "2026-12-04T" not in test["log"]
+    assert ext["log"] is None and "not a GitHub Actions job" in ext["note"] and ext["url"] == "https://ci.example/9"
+    calls = argv()
+    assert calls[0][:4] == ["pr", "view", "7", "--repo"] and "acme/svc" in calls[0]
+    assert calls[1:] == [["run", "view", "--repo", "acme/svc", "--job", "20", "--log-failed"]]
+
+
+def test_gh_run_view_without_failures(tmp_path, monkeypatch):
+    _fake_gh(tmp_path, monkeypatch, [_check("test", "SUCCESS", 2, 20)])
+    out = _Broker(None, _load_policy(None), _github_repo(tmp_path)).tool("gh_run_view")(7)
+    assert out["ok"] and out["failed"] == [] and "no failed check" in out["note"]
+
+
+def test_gh_run_view_is_bounded_in_jobs_size_and_time(tmp_path, monkeypatch):
+    rollup = [_check(f"job{i}", "FAILURE", 2, 20 + i) for i in range(7)]
+    argv = _fake_gh(tmp_path, monkeypatch, rollup, "x\n" * 10, sleep=5)
+    monkeypatch.setattr(ghmod, "RUN_VIEW_JOB_TIMEOUT", 1)
+    monkeypatch.setattr(ghmod, "RUN_VIEW_DEADLINE", 3)
+    broker = _Broker(None, _load_policy(None), _github_repo(tmp_path))
+    started = time.monotonic()
+    out = broker.tool("gh_run_view")(7)
+    assert time.monotonic() - started < 6
+    assert out["ok"] and len(out["failed"]) == 7
+    assert "timed out" in out["failed"][0]["error"]
+    assert all(f["log"] is None for f in out["failed"])
+    assert "deadline" in out["failed"][4]["note"] and "first 5" in out["failed"][6]["note"]
+    assert len([c for c in argv() if c[:2] == ["run", "view"]]) < 5
+    for bad in (10, 10**6):
+        refused = broker.tool("gh_run_view")(7, max_chars=bad)
+        assert refused["ok"] is False and "max_chars" in refused["error"]
+
+
+def test_gh_run_view_can_be_turned_off(tmp_path):
+    policy = tmp_path / "p.yaml"
+    policy.write_text("tools:\n  gh_run_view:\n    enabled: false\n")
+    broker = _Broker(None, _load_policy(policy), _github_repo(tmp_path))
+    assert "gh_run_view" not in broker.tools()
+    out = broker.tool("gh_run_view")(7)
+    assert out["ok"] is False and "not enabled" in out["error"]
+
+
+def test_git_only_instructions_open_prs_with_gh_pr_create(tmp_path):
+    text = session_instructions(_Broker(None, _load_policy(None), _github_repo(tmp_path)))
+    assert "ask the human to open the PR" not in text
+    assert "push a feature branch with git_push" in text and "gh_pr_create" in text
+    assert "Merges stay with the human" in text and "approval page" in text
+    assert "gh_run_view" in text
+    assert "Google Cloud operations" not in text       # git-only: no cloud instructions

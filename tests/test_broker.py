@@ -670,3 +670,17 @@ def test_allow_push_publishes_main_fast_forward_only(tmp_path):
     head = "0" * 40
     forced = broker.tool("git_push")("main", "origin", f"refs/heads/main:{head}")
     assert forced["ok"] is False and "fast-forward only" in forced["error"]
+
+
+
+# ---------------------------------------------------------------- the git-only instructions
+
+from gcp_broker.server import session_instructions
+
+
+def test_git_only_instructions_open_prs_with_gh_pr_create(tmp_path):
+    text = session_instructions(_Broker(None, _load_policy(None), _github_repo(tmp_path)))
+    assert "ask the human to open the PR" not in text
+    assert "push a feature branch with git_push" in text and "gh_pr_create" in text
+    assert "Merges stay with the human" in text and "approval page" in text
+    assert "Google Cloud operations" not in text       # git-only: no cloud instructions

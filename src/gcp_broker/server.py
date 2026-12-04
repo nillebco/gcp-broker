@@ -41,8 +41,8 @@ To ship a change: push a feature branch with git_push, then open the PR yourself
 (head = that branch). Merges stay with the human: gh_pr_merge, when the policy allows it, waits for
 their approval on the host's approval page. A rewritten branch needs force_with_lease.
 Tags: create them locally (git tag -a), publish with git_push_tag (allow-listed names, approved).
-Pull requests: gh_pr_list, gh_pr_view (checks, reviews, comments), gh_pr_comment; gh_pr_review is also
-approved per call.
+Pull requests: gh_pr_list, gh_pr_view (checks, reviews, comments), gh_pr_comment; when a check failed,
+gh_run_view(number) returns the failed jobs' logs (their last lines). gh_pr_review is also approved per call.
 GitHub settings (when the policy allows): gh_variables_list, gh_variable_set (Actions variables, never
 secrets), gh_branch_protection.
 """
@@ -285,6 +285,12 @@ class Broker:
             info = github.gh(["repo", "view", slug, "--json", "defaultBranchRef"])
             base = ((info.get("result") or {}).get("defaultBranchRef") or {}).get("name") or "main"
         return github.pr_create(slug, head, base, title, body, draft)
+
+    def gh_run_view(self, number: int, max_chars: int = 20000, repo: Optional[str] = None) -> dict:
+        """Why a PR's CI failed: its failed checks and, for GitHub Actions jobs, the log of their failed steps
+        (the last `max_chars` characters overall, 1000..100000; at most 5 jobs; within 2 minutes). Read-only."""
+        self._gate("gh_run_view", f"{repo or '.'} #{number}")
+        return github.run_view(self._github_repo(repo), number, max_chars)
 
     def gh_pr_comment(self, number: int, body: str, repo: Optional[str] = None) -> dict:
         """Comment on a PR (as the human's GitHub account)."""

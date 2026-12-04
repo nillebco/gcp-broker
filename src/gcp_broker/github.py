@@ -8,6 +8,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import time
 from typing import Any
 
 from .config import PolicyError
@@ -149,3 +151,89 @@ def pr_merge(repo: str, number: int, method: str, delete_branch: bool) -> dict[s
     if delete_branch:
         args.append("--delete-branch")
     return gh(args)
+
+
+# ---------------------------------------------------------------- CI logs
+
+# Check conclusions worth a log; a check still running has none yet.
+FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
+ACTIONS_JOB = re.compile(r"https://github\.com/[^/]+/[^/]+/actions/runs/(\d+)/job(?:s)?/(\d+)")
+# `gh run view --log-failed` prefixes each line with "job\tstep\t<ISO timestamp> ": the timestamp goes.
+STAMP = re.compile(r"^([^\t\n]*\t[^\t\n]*\t)\d{4}-\d\d-\d\dT[0-9:.]+Z ", re.M)
+RUN_VIEW_MAX_CHARS = 100_000   # the most a caller may ask for
+RUN_VIEW_MAX_JOBS = 5          # failed jobs whose log is fetched; the others are listed only
+RUN_VIEW_DEADLINE = 120        # seconds for the whole call
+RUN_VIEW_JOB_TIMEOUT = 60      # seconds for one job's log
+
+
+def _tail(args: list[str], limit: int, timeout: float) -> dict[str, Any]:
+    """Run `gh args`, keep only the last `limit` characters of its output (spooled to a temporary
+    file, never all in memory), kill it after `timeout` seconds."""
+    env = {**os.environ, "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1", "GH_PAGER": "cat"}
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(["gh", *args], stdout=out, stderr=err, stdin=subprocess.DEVNULL, env=env)
+        try:
+            code = proc.wait(timeout=max(timeout, 1))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return {"ok": False, "error": f"gh timed out after {int(timeout)}s"}
+        size = out.seek(0, os.SEEK_END)
+        out.seek(max(0, size - limit * 4))      # a character is at most 4 bytes
+        text = out.read().decode("utf-8", "replace")
+        err.seek(0)
+        stderr = err.read()[-2000:].decode("utf-8", "replace").strip()
+    result: dict[str, Any] = {"ok": code == 0, "log": text, "truncated": size > limit * 4}
+    if stderr:
+        result["stderr"] = stderr
+    return result
+
+
+def run_view(repo: str, number: int, max_chars: int = 20_000) -> dict[str, Any]:
+    """The logs of a PR's failed GitHub Actions jobs (`gh run view --job J --log-failed`): the last
+    `max_chars` characters overall, shared between at most RUN_VIEW_MAX_JOBS jobs, within
+    RUN_VIEW_DEADLINE seconds. Failed checks that are not Actions jobs are listed with their link."""
+    if not isinstance(max_chars, int) or not 1_000 <= max_chars <= RUN_VIEW_MAX_CHARS:
+        raise PolicyError(f"max_chars must be 1000..{RUN_VIEW_MAX_CHARS}")
+    started = time.monotonic()
+    pr = gh(["pr", "view", _number(number), "--repo", repo, "--json", "headRefName,statusCheckRollup"])
+    if not pr["ok"] or not isinstance(pr.get("result"), dict):
+        return {"ok": False, "error": f"no PR #{number} in {repo}", **({"stderr": pr["stderr"]} if pr.get("stderr") else {})}
+    failed, jobs = [], []
+    for check in pr["result"].get("statusCheckRollup") or []:
+        conclusion = (check.get("conclusion") or check.get("state") or "").upper()
+        if conclusion not in FAILED:
+            continue
+        link = check.get("detailsUrl") or check.get("targetUrl") or ""
+        entry = {"name": check.get("name") or check.get("context") or "?", "workflow": check.get("workflowName") or "",
+                 "conclusion": conclusion, "url": link}
+        match = ACTIONS_JOB.match(link)
+        if match:
+            entry.update(run_id=int(match.group(1)), job_id=int(match.group(2)))
+            jobs.append(entry)
+        else:
+            entry["log"] = None
+            entry["note"] = "not a GitHub Actions job: no log through gh"
+        failed.append(entry)
+    out: dict[str, Any] = {"ok": True, "repo": repo, "number": number, "head": pr["result"].get("headRefName"),
+                           "failed": failed}
+    if not failed:
+        out["note"] = "no failed check (a running check has no conclusion yet)"
+        return out
+    budget = max_chars // max(1, min(len(jobs), RUN_VIEW_MAX_JOBS))
+    for i, entry in enumerate(jobs):
+        left = RUN_VIEW_DEADLINE - (time.monotonic() - started)
+        if i >= RUN_VIEW_MAX_JOBS or left <= 1:
+            entry["log"] = None
+            entry["note"] = (f"skipped: only the first {RUN_VIEW_MAX_JOBS} failed jobs are fetched" if i >= RUN_VIEW_MAX_JOBS
+                             else f"skipped: the call's {RUN_VIEW_DEADLINE}s deadline was reached")
+            continue
+        got = _tail(["run", "view", "--repo", repo, "--job", str(entry["job_id"]), "--log-failed"], budget,
+                    min(RUN_VIEW_JOB_TIMEOUT, left))
+        text = STAMP.sub(r"\1", got.get("log") or "")
+        truncated = got.get("truncated", False) or len(text) > budget
+        entry["log"] = text[-budget:] if text else None
+        entry["truncated"] = truncated
+        if not got["ok"]:
+            entry["error"] = got.get("error") or got.get("stderr") or "gh run view failed"
+    return out

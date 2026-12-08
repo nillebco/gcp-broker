@@ -772,3 +772,14 @@ def test_git_only_instructions_open_prs_with_gh_pr_create(tmp_path):
     assert "Merges stay with the human" in text and "approval page" in text
     assert "gh_run_view" in text
     assert "Google Cloud operations" not in text       # git-only: no cloud instructions
+
+def test_policy_direct_publishes_main_fast_forward_only(tmp_path):
+    remote, work = _repos(tmp_path)
+    approved = tmp_path / "approved.yaml"
+    approved.write_text("tools:\n  git_push:\n    direct: [main]\n")
+    broker = Broker(None, load_policy(approved), work)
+    subprocess.run(["git", "-C", str(work), "commit", "-q", "--allow-empty", "-m", "note"], check=True)
+    assert broker.tool("git_push")("main")["ok"] is True
+    assert broker.tool("git_push")("master")["ok"] is False
+    forced = broker.tool("git_push")("main", "origin", f"refs/heads/main:{'0' * 40}")
+    assert forced["ok"] is False and "fast-forward only" in forced["error"]

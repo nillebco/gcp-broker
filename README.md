@@ -73,7 +73,7 @@ The agent connects to `http://<host>:8775/mcp` with `Authorization: Bearer <toke
 | `gh_variables_list(repo?)` | GitHub | The repo's Actions variables (host `gh`) |
 | `gh_variable_set(name, value, repo?)` | GitHub write | An Actions **variable** (never a secret), names allow-listed |
 | `gh_branch_protection(branch, required_checks, require_pr, approvals, repo?)` | GitHub write | Protects an allow-listed branch: checks, PRs, no force push or deletion |
-| `git_push` on a protected branch | git write | Only branches the host passes with `serve --allow-push BRANCH` (office sessions: `main`), fast-forward only |
+| `git_push` on a protected branch | git write | Only branches the repo's approved policy lists in `git_push: {direct: [main]}` (a knowledge repo published without PRs), or the host passes with `serve --allow-push BRANCH`; fast-forward only |
 | `git_push_tag(tag, remote, repo?)` | git write | Pushes a tag created locally in the box. Off unless enabled; names allow-listed (`v*`); an existing remote tag is never moved; approved per push |
 | `gdrive_pick(query?)` | Drive (office) | `serve --gdrive-token T` only. Opens the Google Picker in the host's browser, pre-searched, and returns what the human selects: their selection is the approval |
 | `gdrive_list(name?, since?, limit?)` | Drive (office) | The files picked (or created by gdrive), newest first. gdrive's `drive.file` scope sees nothing else |

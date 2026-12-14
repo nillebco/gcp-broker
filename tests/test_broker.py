@@ -549,6 +549,7 @@ case "$1" in
   pick)   echo "Opening the Google Picker"; echo "Granted: 1AbCdEfGhIjK  Acme sync - 2026/12/03 - Notes by Gemini" ;;
   list)   echo '{"id": "1AbCdEfGhIjK", "name": "Acme sync - Notes by Gemini", "modifiedTime": "2026-12-03T10:00:00Z"}' ;;
   export) for a; do last="$a"; done; printf '# Summary\nShip it.\n' > "$last" ;;
+  upload) for a; do last="$a"; done; cp "$last" "$GDRIVE_ARGS.uploaded"; echo "1NewUploadIdXYZ" ;;
 esac
 '''
 
@@ -595,6 +596,45 @@ def test_gdrive_refuses_bad_input(tmp_path, monkeypatch):
     broker = Broker(None, load_policy(None), work, drive)
     assert broker.tool("gdrive_export")("../../etc/passwd")["ok"] is False
     assert broker.tool("gdrive_list")(None, "yesterday")["ok"] is False
+
+
+def test_gdrive_upload_creates_a_private_copy_after_approval(tmp_path, monkeypatch):
+    _, work = _repos(tmp_path)
+    drive, argv = _drive(tmp_path, monkeypatch)
+    drive.token.write_text('{"token_server": "https://connect.example"}')
+    (work / "out").mkdir()
+    (work / "out" / "report.docx").write_bytes(b"PK report")
+    broker = Broker(None, load_policy(None), work, drive)
+    assert "gdrive_upload" in broker.tools()
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "deny")
+    assert broker.tool("gdrive_upload")("out/report.docx")["ok"] is False  # nothing leaves unapproved
+    assert not argv.exists()
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    out = broker.tool("gdrive_upload")("out/report.docx", "gdoc")
+    assert out["ok"] is True and out["id"] == "1NewUploadIdXYZ" and out["url"].endswith("1NewUploadIdXYZ")
+    args = argv.read_text().splitlines()
+    assert args[0] == "upload" and "--destination-mimetype=gdoc" in args
+    assert "--token-server=https://connect.example" in args
+    assert not any(a.startswith(("--folder-id", "--drive-id", "--overwrite")) for a in args)  # My Drive, new file
+    assert args[-1] != str(work / "out" / "report.docx")  # the approved snapshot, not the live repo file
+    assert (tmp_path / "argv.uploaded").read_bytes() == b"PK report"
+
+
+def test_gdrive_upload_refuses_paths_outside_the_repo_and_bad_convert(tmp_path, monkeypatch):
+    _, work = _repos(tmp_path)
+    drive, argv = _drive(tmp_path, monkeypatch)
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "allow")
+    monkeypatch.setenv("GCP_BROKER_I_KNOW", "1")
+    (tmp_path / "secret.txt").write_text("nope")
+    (work / "link.txt").symlink_to(tmp_path / "secret.txt")
+    (work / "a.md").write_text("# hi")
+    broker = Broker(None, load_policy(None), work, drive)
+    assert broker.tool("gdrive_upload")("../secret.txt")["ok"] is False
+    assert broker.tool("gdrive_upload")("link.txt")["ok"] is False
+    assert broker.tool("gdrive_upload")(".")["ok"] is False
+    assert broker.tool("gdrive_upload")("a.md", "pdf")["ok"] is False
+    assert not argv.exists()
 
 
 FAKE_SHEETS = r'''#!/bin/sh

@@ -13,11 +13,12 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import approvals, gcloud, git, github, terraform
+from . import approvals, gcloud, gdrive, git, github, terraform
 from .config import GCP_TOOLS, GDRIVE_TOOLS, GH_TOOLS, GIT_TOOLS, SHEET_TOOLS, Policy, PolicyError, Tenant
 
 AUDIT = Path(os.environ.get("GCP_BROKER_STATE", "~/.local/state/gcp-broker")).expanduser() / "audit.jsonl"
@@ -51,7 +52,9 @@ Google Drive, as the human, limited to the files they pick: gdrive_pick(query) o
 Picker in the human's browser on the host and waits until they select files (tell them first);
 gdrive_list(name, since) lists what was picked, newest first; gdrive_export(file_id) returns a Google
 Doc as Markdown. Nothing else in their Drive is reachable. Keep exported text out of the repo
-unless the human asks to file it.
+unless the human asks to file it. gdrive_upload(path, convert?) puts a NEW file from the repo in the
+human's My Drive, shared with no one (they approve it on the host, then move it to its restricted
+folder themselves): give them the returned url.
 Pinned spreadsheets (when offered): sheet_read(range, spreadsheet_id?) returns the cells as displayed;
 sheet_append(range, values) adds rows (new items: never compute a "first empty row" yourself);
 sheet_write(range, values, expect) overwrites cells, refused if they changed since you read them.
@@ -414,6 +417,22 @@ class Broker:
         self._gate("gdrive_export", file_id)
         return self.drive.export(file_id)
 
+    def gdrive_upload(self, path: str, convert: Optional[str] = None) -> dict:
+        """Upload a file of the repo (`path`, relative to it) to the human's My Drive as a NEW file,
+        shared with no one: they move it to the restricted folder it belongs in. `convert`: "gdoc",
+        "gsheet" or "gslide" to make it a Google Doc / Sheet / Slides; default the file as is.
+        The human approves every upload on the host first. Returns the file's id and url."""
+        if convert is not None and convert not in gdrive.CONVERT:
+            raise PolicyError(f"convert takes one of {', '.join(gdrive.CONVERT)}")
+        source = Path(self._source_dir(path))
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = self.drive.snapshot(source, tmp)
+            self._approve_write("gdrive_upload",
+                                f"upload to My Drive (shared with no one)\nfile {source.relative_to(self.repo)}\n"
+                                f"size {snap['size']} bytes\nsha256 {snap['sha256']}"
+                                + (f"\nconvert to {convert}" if convert else ""))
+            return self.drive.upload(snap, convert)
+
     def sheet_read(self, range: str, spreadsheet_id: Optional[str] = None) -> dict:
         """Read an A1 range of a pinned spreadsheet (e.g. "Team!A:C", "Tracker!A:O"), as displayed.
         `spreadsheet_id`: default the session's first pinned spreadsheet."""
@@ -422,14 +441,18 @@ class Broker:
         self._gate("sheet_read", f"{sid} {range}")
         return self.drive.sheet_read(sid, range)
 
-    def _approve_sheet(self, tool: str, sid: str, range: str, rows: list[list]) -> None:
+    def _approve_write(self, tool: str, details: str) -> None:
+        """Drive writes: always asked on the host, whatever the policy (an office session has none)."""
         self.policy.reload_if_changed()
         if self.policy.rule(tool).get("enabled", True) is False:
             raise PolicyError(f"{tool} is disabled by this repo's approved policy")
-        table = "\n".join(" | ".join("" if v is None else str(v) for v in row) for row in rows)
-        ok, why = approvals.approve(self.name, tool, f"spreadsheet {sid}\nrange {range}\n\n{table}")
+        ok, why = approvals.approve(self.name, tool, details)
         if not ok:
             raise PolicyError(f"{tool}: {why}")
+
+    def _approve_sheet(self, tool: str, sid: str, range: str, rows: list[list]) -> None:
+        table = "\n".join(" | ".join("" if v is None else str(v) for v in row) for row in rows)
+        self._approve_write(tool, f"spreadsheet {sid}\nrange {range}\n\n{table}")
 
     def sheet_append(self, range: str, values: list[list], spreadsheet_id: Optional[str] = None) -> dict:
         """Add rows after the last row of a table (e.g. "Tracker!A:N"). Google places them, so two

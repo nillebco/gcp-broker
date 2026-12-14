@@ -66,7 +66,9 @@ GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection",
             "gh_run_view"}
 # Google Drive files the human picks (office sessions, serve --gdrive-token): gdrive's drive.file
 # permission reaches only the files picked in the Picker on the host, so no approval is needed.
-GDRIVE_TOOLS = {"gdrive_pick", "gdrive_list", "gdrive_export"}
+# gdrive_upload (a new file in the human's My Drive, shared with no one) is approved on the host
+# every time, whatever the policy says, like the sheet writes.
+GDRIVE_TOOLS = {"gdrive_pick", "gdrive_list", "gdrive_export", "gdrive_upload"}
 # The spreadsheets the host pins (serve --sheet ID): read freely, every write approved by the human
 # on the host whatever the policy says (an office session has no repo policy to enable it).
 SHEET_TOOLS = {"sheet_read", "sheet_append", "sheet_write"}

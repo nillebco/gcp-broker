@@ -3,12 +3,15 @@
 The token never reaches the box. gdrive holds Google's drive.file permission: it reaches only the
 files the human selected in the Google Picker (or that gdrive created). gdrive_pick opens the
 Picker in the HOST's browser, so the human's own selection is the approval; listing and exporting
-cannot see anything else in their Drive.
+cannot see anything else in their Drive. gdrive_upload only ever CREATES a file, in the human's My
+Drive, shared with no one: the human moves it where it belongs (a restricted folder) themselves.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -26,6 +29,9 @@ MAX_ROWS, MAX_COLS = 50, 30
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 MAX_TEXT = 200_000
 PICK_TIMEOUT_S = 600
+MAX_UPLOAD = 50 * 1024 * 1024
+# Upload as is, or converted to a Google Doc / Sheet / Slides (gdrive's destination aliases).
+CONVERT = ("gdoc", "gsheet", "gslide")
 
 
 def find_exe() -> str | None:
@@ -112,6 +118,50 @@ class Drive:
             text = out.read_text(errors="replace")
         truncated = len(text) > MAX_TEXT
         return {"ok": True, "id": file_id, "markdown": text[:MAX_TEXT], "truncated": truncated}
+
+    def _token_server(self) -> str | None:
+        """gdrive's upload skips its OAuth-client check only when --token-server is passed; the
+        token file names its server (export and list read it from there by themselves)."""
+        try:
+            server = json.loads(self.token.read_text()).get("token_server")
+        except (OSError, ValueError):
+            return None
+        return server if isinstance(server, str) and server.startswith("https://") else None
+
+    @staticmethod
+    def snapshot(path: Path, tmp: str) -> dict[str, Any]:
+        """Copy the file out of the repo before anyone approves it: the box can rewrite the repo at
+        any time, so what is uploaded is exactly what the human saw (name, size, sha256)."""
+        if not path.is_file() or path.is_symlink():
+            raise PolicyError(f"{path.name!r} is not a regular file")
+        size = path.stat().st_size
+        if size > MAX_UPLOAD:
+            raise PolicyError(f"{path.name} is {size} bytes; uploads stop at {MAX_UPLOAD}")
+        copy = Path(tmp) / "upload" / path.name
+        copy.parent.mkdir()
+        shutil.copyfile(path, copy)
+        digest = hashlib.sha256(copy.read_bytes()).hexdigest()
+        return {"copy": copy, "name": path.name, "size": copy.stat().st_size, "sha256": digest}
+
+    def upload(self, snap: dict[str, Any], convert: str | None) -> dict[str, Any]:
+        """Create a NEW file in My Drive from a snapshot (never update an earlier upload: the
+        mapping file is fresh every time)."""
+        copy: Path = snap["copy"]
+        mime = mimetypes.guess_type(copy.name)[0] or "application/octet-stream"
+        args = ["upload", "-t", str(self.token), f"--mapping-path={copy.parent.parent / 'map.json'}",
+                f"--source-mimetype={mime}"]
+        if convert:
+            args.append(f"--destination-mimetype={convert}")
+        server = self._token_server()
+        if server:
+            args.append(f"--token-server={server}")
+        proc = self._run([*args, "--", str(copy)], str(copy.parent.parent))
+        lines = proc.stdout.strip().splitlines()
+        file_id = lines[-1].strip() if lines else ""
+        if proc.returncode != 0 or not FILE_ID.fullmatch(file_id):
+            return self._fail(proc)
+        return {"ok": True, "id": file_id, "name": snap["name"], "size": snap["size"], "sha256": snap["sha256"],
+                "url": f"https://drive.google.com/open?id={file_id}", "where": "My Drive, shared with no one"}
 
     # ------------------------------------------------------------ pinned spreadsheets
 

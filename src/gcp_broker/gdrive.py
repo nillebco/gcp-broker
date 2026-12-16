@@ -49,7 +49,8 @@ def find_exe() -> str | None:
 class Drive:
     def __init__(self, token: Path, app_id: str | None = None, exe: str | None = None,
                  sheets: list[str] | None = None):
-        """`sheets`: the spreadsheet ids sheet_read / sheet_write may touch (pinned by the host)."""
+        """`sheets`: the host's pinned spreadsheets, the first one the default of the sheet tools. Any
+        other spreadsheet the human picked works too: the pick is their approval, as for Docs."""
         self.token = token.expanduser()
         self.app_id = app_id
         self.sheets = [i for i in (sheets or []) if FILE_ID.fullmatch(i)]
@@ -163,13 +164,23 @@ class Drive:
         return {"ok": True, "id": file_id, "name": snap["name"], "size": snap["size"], "sha256": snap["sha256"],
                 "url": f"https://drive.google.com/open?id={file_id}", "where": "My Drive, shared with no one"}
 
-    # ------------------------------------------------------------ pinned spreadsheets
+    # ------------------------------------------------------------ spreadsheets (pinned or picked)
 
     def sheet(self, spreadsheet_id: str | None) -> str:
+        """The spreadsheet to use: `spreadsheet_id`, or the first pinned one. drive.file decides the
+        rest: Google answers "not found" for a spreadsheet the human never picked."""
         sid = spreadsheet_id or (self.sheets[0] if self.sheets else "")
-        if sid not in self.sheets:
-            raise PolicyError(f"spreadsheet {sid!r} is not one this session may use ({', '.join(self.sheets) or 'none'})")
+        if not sid:
+            raise PolicyError("no default spreadsheet in this session: pass spreadsheet_id (gdrive_pick it first)")
+        if not FILE_ID.fullmatch(sid):
+            raise PolicyError(f"{sid!r} is not a spreadsheet id")
         return sid
+
+    def _sheet_fail(self, proc: subprocess.CompletedProcess) -> dict[str, Any]:
+        failed = self._fail(proc)
+        if re.search(r"\b404\b|not found|notFound", failed["error"], re.I):
+            failed["error"] += " (not picked yet? ask the human to gdrive_pick it once)"
+        return failed
 
     @staticmethod
     def check_range(cell_range: str) -> None:
@@ -191,7 +202,7 @@ class Drive:
         with tempfile.TemporaryDirectory() as tmp:
             proc = self._run(["sheet-read", "-t", str(self.token), "--", sid, cell_range], tmp)
         if proc.returncode != 0:
-            return self._fail(proc)
+            return self._sheet_fail(proc)
         return {"ok": True, **json.loads(proc.stdout.strip().splitlines()[-1])}
 
     def sheet_write(self, sid: str, cell_range: str, values: list[list]) -> dict[str, Any]:
@@ -199,7 +210,7 @@ class Drive:
             proc = self._run(["sheet-write", "-t", str(self.token), f"--values={json.dumps(values)}",
                               "--", sid, cell_range], tmp)
         if proc.returncode != 0:
-            return self._fail(proc)
+            return self._sheet_fail(proc)
         return {"ok": True, **json.loads(proc.stdout.strip().splitlines()[-1])}
 
     def sheet_append(self, sid: str, cell_range: str, values: list[list]) -> dict[str, Any]:
@@ -207,5 +218,5 @@ class Drive:
             proc = self._run(["sheet-append", "-t", str(self.token), f"--values={json.dumps(values)}",
                               "--", sid, cell_range], tmp)
         if proc.returncode != 0:
-            return self._fail(proc)
+            return self._sheet_fail(proc)
         return {"ok": True, **json.loads(proc.stdout.strip().splitlines()[-1])}

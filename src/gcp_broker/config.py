@@ -69,8 +69,8 @@ GH_TOOLS = {"gh_variables_list", "gh_variable_set", "gh_branch_protection",
 # gdrive_upload (a new file in the human's My Drive, shared with no one) is approved on the host
 # every time, whatever the policy says, like the sheet writes.
 GDRIVE_TOOLS = {"gdrive_pick", "gdrive_list", "gdrive_export", "gdrive_upload"}
-# The spreadsheets the host pins (serve --sheet ID): read freely, every write approved by the human
-# on the host whatever the policy says (an office session has no repo policy to enable it).
+# Spreadsheets the human picked (drive.file reaches nothing else; serve --sheet ID sets the default):
+# read freely, every write approved by the human on the host whatever the policy says.
 SHEET_TOOLS = {"sheet_read", "sheet_append", "sheet_write"}
 GCP_TOOLS = (SAFE_TOOLS | DANGEROUS_TOOLS) - GH_TOOLS - GIT_TOOLS - GDRIVE_TOOLS - SHEET_TOOLS
 TOOLS = GCP_TOOLS | GIT_TOOLS | GH_TOOLS | GDRIVE_TOOLS | SHEET_TOOLS

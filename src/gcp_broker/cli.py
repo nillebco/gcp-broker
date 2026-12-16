@@ -137,8 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gdrive-app-id", help="Cloud project number of gdrive's OAuth client, for the Picker")
     p.add_argument("--allow-push", action="append", metavar="BRANCH",
                    help="a protected branch git_push may publish in this session, fast-forward only (repeatable)")
-    p.add_argument("--sheet", action="append", help="a spreadsheet id sheet_read/sheet_write may use (repeatable; "
-                   "needs --gdrive-token, and the sheet picked once)")
+    p.add_argument("--sheet", action="append", help="a spreadsheet the sheet tools default to (repeatable, the first is the "
+                   "default; any other picked spreadsheet works with spreadsheet_id)")
     p.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)

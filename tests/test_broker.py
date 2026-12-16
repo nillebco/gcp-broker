@@ -665,19 +665,40 @@ def _sheet_broker(tmp_path, monkeypatch, sheets=("1E3rJteHgCQVHrBbzEA9x6ellHJrsn
     return Broker(None, load_policy(None), work, Drive(token, None, str(exe), list(sheets))), state
 
 
-def test_sheet_tools_only_with_a_pinned_sheet(tmp_path, monkeypatch):
+def test_sheet_tools_with_drive_even_without_a_pinned_sheet(tmp_path, monkeypatch):
     broker, _ = _sheet_broker(tmp_path, monkeypatch)
     assert {"sheet_read", "sheet_append", "sheet_write"} <= set(broker.tools())
     (tmp_path / "b").mkdir()
     bare, _ = _sheet_broker(tmp_path / "b", monkeypatch, sheets=())
-    assert "sheet_read" not in bare.tools()
+    assert "sheet_read" in bare.tools()
+    refused = bare.tool("sheet_read")("Team!A:C")  # no default: it must say which one
+    assert refused["ok"] is False and "spreadsheet_id" in refused["error"]
+    assert bare.tool("sheet_read")("Team!A:C", "1PickedSpreadsheetIdXYZ")["values"] == [["Open"]]
 
 
-def test_sheet_refuses_other_spreadsheets_and_bad_ranges(tmp_path, monkeypatch):
+def test_sheet_reads_a_picked_spreadsheet_and_refuses_bad_input(tmp_path, monkeypatch):
     broker, _ = _sheet_broker(tmp_path, monkeypatch)
-    assert broker.tool("sheet_read")("Team!A:C", "1OtherSpreadsheetIdXYZ")["ok"] is False
+    assert broker.tool("sheet_read")("Team!A:C", "1PickedSpreadsheetIdXYZ")["values"] == [["Open"]]
+    assert "1PickedSpreadsheetIdXYZ" in (tmp_path / "argv").read_text().splitlines()
+    assert broker.tool("sheet_read")("Team!A:C", "../../etc/passwd")["ok"] is False
+    assert broker.tool("sheet_read")("Team!A:C", "--token=x")["ok"] is False
     assert broker.tool("sheet_read")("Team!A:C; DROP")["ok"] is False
     assert broker.tool("sheet_read")("Team!A:C")["values"] == [["Open"]]
+
+
+def test_sheet_not_picked_says_to_pick_it(tmp_path, monkeypatch):
+    broker, _ = _sheet_broker(tmp_path, monkeypatch)
+    (tmp_path / "gdrive").write_text("#!/bin/sh\necho 'HttpError 404: Requested entity was not found.' >&2\nexit 1\n")
+    out = broker.tool("sheet_read")("Team!A:C", "1NeverPickedIdXYZ")
+    assert out["ok"] is False and "gdrive_pick" in out["error"]
+
+
+def test_sheet_writes_to_a_picked_spreadsheet_need_approval(tmp_path, monkeypatch):
+    broker, _ = _sheet_broker(tmp_path, monkeypatch, sheets=())
+    monkeypatch.setenv("GCP_BROKER_APPROVER", "deny")
+    assert broker.tool("sheet_append")("Tracker!A:N", [["x"]], "1PickedSpreadsheetIdXYZ")["ok"] is False
+    argv = tmp_path / "argv"
+    assert not argv.exists() or "sheet-append" not in argv.read_text()  # nothing written unapproved
 
 
 def test_sheet_write_refuses_when_cells_changed(tmp_path, monkeypatch):

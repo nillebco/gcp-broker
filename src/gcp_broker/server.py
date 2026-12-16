@@ -55,11 +55,11 @@ Doc as Markdown. Nothing else in their Drive is reachable. Keep exported text ou
 unless the human asks to file it. gdrive_upload(path, convert?) puts a NEW file from the repo in the
 human's My Drive, shared with no one (they approve it on the host, then move it to its restricted
 folder themselves): give them the returned url.
-Pinned spreadsheets (when offered): sheet_read(range, spreadsheet_id?) returns the cells as displayed;
-sheet_append(range, values) adds rows (new items: never compute a "first empty row" yourself);
-sheet_write(range, values, expect) overwrites cells, refused if they changed since you read them.
-Both ask the human on the host first. The first
-spreadsheet is the default. If a read is refused as not found, ask the human to gdrive_pick it once.
+Spreadsheets the human picked (or the host pinned): sheet_read(range, spreadsheet_id?) returns the
+cells as displayed; sheet_append(range, values) adds rows (new items: never compute a "first empty
+row" yourself); sheet_write(range, values, expect) overwrites cells, refused if they changed since you
+read them. Both writes ask the human on the host first. The first pinned spreadsheet is the default;
+pass spreadsheet_id for any other. If a read fails as not found, ask the human to gdrive_pick it once.
 """
 
 
@@ -85,7 +85,7 @@ class Broker:
 
     def tools(self) -> list[str]:
         offered = (GCP_TOOLS if self.tenant else set()) | GIT_TOOLS | GH_TOOLS | (GDRIVE_TOOLS if self.drive else set())
-        if self.drive and self.drive.sheets:
+        if self.drive:
             offered |= SHEET_TOOLS
         return sorted(t for t in offered if self.policy.enabled(t))
 
@@ -434,8 +434,8 @@ class Broker:
             return self.drive.upload(snap, convert)
 
     def sheet_read(self, range: str, spreadsheet_id: Optional[str] = None) -> dict:
-        """Read an A1 range of a pinned spreadsheet (e.g. "Team!A:C", "Tracker!A:O"), as displayed.
-        `spreadsheet_id`: default the session's first pinned spreadsheet."""
+        """Read an A1 range of a spreadsheet the human picked (e.g. "Team!A:C", "Tracker!A:O"), as
+        displayed. `spreadsheet_id`: default the session's first pinned spreadsheet."""
         sid = self.drive.sheet(spreadsheet_id)
         self.drive.check_range(range)
         self._gate("sheet_read", f"{sid} {range}")
